@@ -417,13 +417,23 @@ def _strip_preamble_keep_from_abstract(
     return abstract_text, body_text, preamble_names
 
 
+def _is_real_terminal_header(match: re.Match[str]) -> bool:
+    """Reject lowercase line-wrapped prose words (e.g. 'Three\\nmapping\\nreferences')."""
+    header = match.group("header").strip()
+    if header.islower():
+        prefix = match.group(0)[: match.start("header") - match.start()].strip()
+        if not prefix:
+            return False
+    return True
+
+
 def _strip_terminal_sections(text: str) -> str:
     """Truncate text at Acknowledgments / References / Appendix / Funding."""
     # Only strip if the match appears after the first 20% of the document (avoid TOC false hits)
     min_pos = int(0.20 * len(text))
     earliest = len(text)
     for match in _TERMINAL_SECTION_RE.finditer(text):
-        if match.start("header") >= min_pos:
+        if match.start("header") >= min_pos and _is_real_terminal_header(match):
             earliest = match.start()
             break
     inline_min_pos = int(0.35 * len(text))
@@ -752,7 +762,8 @@ def render_blind_page_montages(
             if len(b) < 7 or b[6] != 0:
                 continue
             btxt = str(b[4]).strip()
-            if _TERMINAL_SECTION_RE.search(btxt):
+            m = _TERMINAL_SECTION_RE.search(btxt)
+            if m and _is_real_terminal_header(m):
                 y0_f = float(b[1]) / h_pt
                 if term_y0_frac is None or y0_f < term_y0_frac:
                     term_y0_frac = y0_f
