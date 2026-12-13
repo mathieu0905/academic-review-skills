@@ -66,6 +66,7 @@ class ReferencePeerAudit:
     topic_similarity: float
     sha256_short: str
     source_path: str = ""
+    pub_year: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -77,6 +78,7 @@ class PoolAuditResult:
     peer_audits: list[ReferencePeerAudit]
     mean_topic_similarity: float
     min_topic_similarity: float
+    mean_peer_year: float | None = None
     rejected_duplicates: list[str] = field(default_factory=list)
     rejected_self_matches: list[str] = field(default_factory=list)
     rejected_short_pdfs: list[str] = field(default_factory=list)
@@ -183,6 +185,29 @@ def _load_provenance_map(refs: list[RawPaper]) -> dict[str, dict[str, Any]]:
     return prov_map
 
 
+def _infer_peer_year(paper: RawPaper, prov_map: dict[str, dict[str, Any]]) -> int | None:
+    """Infer publication year from provenance sidecar, paper metadata, filename, or preamble."""
+    if paper.year and 2015 <= int(paper.year) <= 2030:
+        return int(paper.year)
+    if paper.source_path:
+        rec = prov_map.get(Path(paper.source_path).name.casefold())
+        if rec and rec.get("year"):
+            try:
+                yr = int(rec["year"])
+                if 2015 <= yr <= 2030:
+                    return yr
+            except (TypeError, ValueError):
+                pass
+        m = re.search(r"(?:^|[_\-\s])(20[12][0-9])(?:[_\-\s.]|$)", Path(paper.source_path).name)
+        if m:
+            return int(m.group(1))
+    head = (paper.raw_text or "")[:3000]
+    m_head = re.search(r"(?:©|Copyright|Proceedings|ICSE|FSE|ASE|ISSTA|ICLR|NeurIPS|ICML|CVPR|ACL|ISCA|ASPLOS|MICRO|HPCA|OSDI|SOSP|OOPSLA|PLDI)[^\n]{0,40}\b(20[12][0-9])\b", head, re.IGNORECASE)
+    if m_head:
+        return int(m_head.group(1))
+    return None
+
+
 def _is_unverified_preprint(paper: RawPaper, prov_map: dict[str, dict[str, Any]]) -> bool:
     """Return True if a peer looks like an unrefereed preprint lacking acceptance evidence."""
     # 1. Explicit provenance from preset catalog or peer_provenance.json takes precedence
@@ -278,6 +303,7 @@ def audit_reference_pool(
             continue
         filtered_refs.append(r)
         clean_title = (r.title or r.paper_id).strip()
+        pub_yr = _infer_peer_year(r, prov_map)
         peer_audits.append(
             ReferencePeerAudit(
                 paper_id=r.paper_id,
@@ -286,12 +312,15 @@ def audit_reference_pool(
                 topic_similarity=round(sim, 4),
                 sha256_short=rh_short,
                 source_path=r.source_path,
+                pub_year=pub_yr,
             )
         )
 
     final_sims = [p.topic_similarity for p in peer_audits]
     mean_sim = float(np.mean(final_sims)) if final_sims else 0.0
     min_sim = float(np.min(final_sims)) if final_sims else 0.0
+    peer_years = [p.pub_year for p in peer_audits if p.pub_year is not None]
+    mean_peer_year = round(float(np.mean(peer_years)), 2) if peer_years else None
     low_sim_count = sum(1 for s in final_sims if s < LOW_PEER_SIM_THRESHOLD)
 
     issues: list[str] = []
@@ -327,6 +356,7 @@ def audit_reference_pool(
         peer_audits=peer_audits,
         mean_topic_similarity=round(mean_sim, 4),
         min_topic_similarity=round(min_sim, 4),
+        mean_peer_year=mean_peer_year,
         rejected_duplicates=rejected_dups,
         rejected_self_matches=rejected_self,
         rejected_short_pdfs=rejected_short,

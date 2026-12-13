@@ -35,6 +35,7 @@ DOSSIER_V3_SYSTEM_PROMPT = """You are a rigorous, uncompromising Senior Area Cha
 
 CRITICAL RULES:
 - Base your audit STRICTLY on the provided anonymized text and attached masked page images. Do NOT guess authors, institutions, or venues.
+- ERA-NEUTRALITY RULE: Do NOT penalize a paper merely for using an earlier-generation LLM/model backbone (e.g., GPT-3.5/GPT-4 vs. newer models) if its methodology, ablations, and relative gains over contemporaneous baselines are rigorous.
 - DO NOT confuse neat presentation or a clean motivation plot with true research impact. Incremental, derivative papers are easy to write clearly—explicitly call out incremental repackaging of well-known ideas and mark it as a major/fatal novelty flaw.
 - Conversely, DO NOT over-penalize dense, ambitious, genuinely novel work just because it introduces unfamiliar abstractions; audit whether its FULL evaluation (end-to-end numbers, tables, figures, ablations, hardware/theoretical rigor) proves its core claims.
 - If blind-masked page images are attached, inspect the figures, architecture diagrams, plots, and tables directly—cite exact numbers, missing baselines, misleading axes, or decisive visual results you observe.
@@ -66,6 +67,7 @@ DOSSIER_SYSTEM_PROMPT = """You are a sharp, skeptical Area Chair writing an unva
 
 CRITICAL RULES:
 - Base your audit STRICTLY on the provided anonymized text. Do NOT attempt to guess authors, institutions, or publication venues.
+- ERA-NEUTRALITY RULE: Do NOT penalize a paper merely for using an earlier-generation LLM/model backbone (e.g., GPT-3.5/GPT-4 vs. newer models) if its methodology, ablations, and relative gains over contemporaneous baselines are rigorous.
 - DO NOT flatter or smooth over weaknesses. Weak or incremental manuscripts must read clearly weak; genuinely strong, rigorous manuscripts must read clearly strong.
 - Audit concretely: cite exact experimental scale (dataset/benchmark sizes, model sizes, synthetic vs. real workloads), missing strong SOTA baselines, missing ablations, unproven claims, narrow scope, incremental novelty, or formal/algorithmic flaws directly observed in the text.
 - Likewise, explicitly note genuine conceptual breakthroughs, rigorous proofs/analyses, or unusually comprehensive empirical validation when truly present.

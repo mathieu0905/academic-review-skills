@@ -29,6 +29,7 @@ from p_accept.calibration import (
     FEATURE_COLUMNS_V2,
     PriorAdjustedCalibrator,
     classify_positioning,
+    compute_year_gap_recency_offset,
     predict_fused_with_ci,
 )
 from p_accept.dossier import TechnicalDossier, extract_dossier
@@ -601,15 +602,18 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         feat_dict = {k: float(np.mean([fd[k] for fd in fdicts])) for k in fdicts[0]}
         perm_std = float(np.mean([r.perm_std_overall for _, _, r in per_model_results]))
 
-    # Apply forward-year recency-drift correction when comparing against prior-year peers
-    # (0.0 automatically if user explicitly passes --ref-year == --year).
+    # Apply signed year-gap recency-drift calibration using actual mean peer publication year
+    # (negative offset when candidate is newer than peers; positive compensation when backtesting
+    # older papers against newer peers; 0.0 when same-year).
     raw_rec_off = getattr(args, "recency_offset", None)
     if raw_rec_off is not None:
         recency_offset = float(raw_rec_off)
-    elif args.year is not None and getattr(args, "ref_year", None) is not None and int(args.ref_year) >= int(args.year):
-        recency_offset = 0.0
     else:
-        recency_offset = DEFAULT_FORWARD_YEAR_RECENCY_OFFSET
+        recency_offset, _year_gap = compute_year_gap_recency_offset(
+            target_year=args.year,
+            mean_peer_year=pool_audit.mean_peer_year if pool_audit is not None else None,
+            ref_year=getattr(args, "ref_year", None),
+        )
 
     pw_weights_path = Path(args.pairwise_weights) if getattr(args, "pairwise_weights", None) else DEFAULT_WEIGHTS_PW_JSON
     if pairwise_res is not None and pw_weights_path.exists():

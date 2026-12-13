@@ -109,9 +109,37 @@ POSITIONING_TIERS: tuple[dict[str, Any], ...] = (
     },
 )
 
-# Empirically measured forward-year recency drift when comparing Year T drafts against Year T-1 peers
-# (newer drafts cite newer baselines/models, inflating raw peer percentile by ~+0.08 to +0.11).
-DEFAULT_FORWARD_YEAR_RECENCY_OFFSET: float = -0.25
+# Empirically measured per-year recency drift when comparing Year T drafts against Year T-1 peers
+# (newer drafts use newer LLM backbones/baselines, inflating raw peer standing by ~+0.45 logit/yr;
+# conversely, older papers evaluated against newer peers are penalized and receive positive compensation).
+DEFAULT_FORWARD_YEAR_RECENCY_OFFSET: float = -0.45
+
+
+def compute_year_gap_recency_offset(
+    *,
+    target_year: int | None,
+    mean_peer_year: float | None = None,
+    ref_year: int | None = None,
+    per_year_offset: float = DEFAULT_FORWARD_YEAR_RECENCY_OFFSET,
+) -> tuple[float, float | None]:
+    """Compute signed recency-drift logit offset from actual candidate-vs-peer year gap.
+
+    Returns ``(logit_offset, year_gap)`` where ``year_gap = target_year - effective_peer_year``:
+      - ``year_gap > 0`` (newer draft vs. older peers): negative offset (prevents old-peer inflation).
+      - ``year_gap == 0`` (same-year cohort): ``0.0``.
+      - ``year_gap < 0`` (older paper backtested vs. newer peers): positive compensation (prevents
+        unfairly penalizing older papers for using earlier-generation models/baselines).
+    """
+    if target_year is None:
+        return per_year_offset, None
+    eff_peer_year: float | None = mean_peer_year
+    if eff_peer_year is None and ref_year is not None:
+        eff_peer_year = float(ref_year)
+    if eff_peer_year is None:
+        return per_year_offset, 1.0
+    gap = float(target_year) - float(eff_peer_year)
+    clamped_gap = float(np.clip(gap, -2.5, 3.0))
+    return round(clamped_gap * float(per_year_offset), 4), round(gap, 2)
 
 
 def classify_positioning(

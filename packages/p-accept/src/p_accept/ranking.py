@@ -74,6 +74,7 @@ CRITICAL RULES:
 - All manuscripts in this cohort are anonymous peers; treat every paper identically.
 - Judge STRICTLY on the single aspect requested at the end of the prompt. Do NOT compensate or balance against other aspects.
 - ANTI-CLARITY-TAX RULE: Do NOT confuse neat presentation with true novelty, soundness, or overall impact.
+- ERA-NEUTRALITY RULE: Do NOT penalize a paper solely for using an older LLM/model generation (e.g., GPT-3.5/GPT-4) when its methodology and gains over contemporaneous baselines are strong.
 - STRICT VETO RULE: Top-tier conferences reject on a single fatal flaw (incremental novelty, missing key SOTA baselines, unproven core claims, or broken assumptions).
 - Produce a STRICT COMPLETE RANKING of ALL paper IDs from strongest (first) to weakest (last) with NO ties and NO omitted IDs.
 - Output ONLY a single valid JSON object matching the requested schema."""
