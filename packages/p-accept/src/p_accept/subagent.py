@@ -695,6 +695,131 @@ def cmd_subagent_prepare_c(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_stage1_triggers_oral(state: dict[str, Any], ckpt: CheckpointStore) -> tuple[bool, str, float]:
+    """Deterministically check whether Stage 1 reaches Accept or Strong Accept (0 LLM calls)."""
+    try:
+        from p_accept.calibration import (
+            PriorAdjustedCalibrator,
+            classify_positioning,
+            compute_year_gap_recency_offset,
+            predict_fused_with_ci,
+        )
+        from p_accept.cli import (
+            DEFAULT_WEIGHTS_PW_JSON,
+            DEFAULT_WEIGHTS_V1_JSON,
+            DEFAULT_WEIGHTS_V2_JSON,
+            _select_pairwise_anchors,
+            lookup_venue_params,
+        )
+
+        evaluator = create_evaluator(state["model"])
+        sa = state["stage_a"]
+        blind_by_pid = sa["blind_by_pid"]
+        n_imgs_by_pid = {v["paper_key"]: v["n_imgs"] for v in sa["tasks"].values()}
+        cand_pid = state["cand_paper_id"]
+        ref_pids = state["ref_paper_ids"]
+
+        def _dimgs(pid: str):
+            n = n_imgs_by_pid[pid]
+            return [f"doc_01/page_m{i}.jpg" for i in range(n)] if n > 0 else None
+
+        c_dos = extract_dossier(cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(cand_pid))
+        r_dos = [extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(pid)) for pid in ref_pids]
+        ranking = run_comparative_ranking(
+            c_dos, r_dos, evaluator, n_permutations=state["permutations"], seed=state["seed"], checkpoint=ckpt, prompt_version=PROMPT_VER, workers=1, independent_dims=True
+        )
+        ref_blind_map = {pid: blind_by_pid[pid] for pid in ref_pids}
+        anchors = _select_pairwise_anchors(ranking.ref_ordered_keys, ref_blind_map, n_anchors=3)
+        pw = run_direct_pairwise_verification(
+            cand_pid, blind_by_pid[cand_pid], anchors, evaluator, seed=state["seed"], checkpoint=ckpt, bidirectional=True, workers=1
+        )
+        weights_path = DEFAULT_WEIGHTS_V2_JSON if DEFAULT_WEIGHTS_V2_JSON.exists() else DEFAULT_WEIGHTS_V1_JSON
+        cal = PriorAdjustedCalibrator.load(weights_path)
+        yaml_pi, noise_v, n_rev = lookup_venue_params(state["venue"], year=state.get("year"))
+        pi_v = float(state["accept_rate"]) if state.get("accept_rate") is not None else yaml_pi
+        feat_dict = ranking.feature_dict_v2() if "r_veto_resistance" in cal.feature_names else ranking.feature_dict()
+        rec_off, _ = compute_year_gap_recency_offset(
+            target_year=state.get("year"), ref_year=state.get("ref_year"), venue=state["venue"]
+        )
+        if DEFAULT_WEIGHTS_PW_JSON.exists():
+            cal_pw = PriorAdjustedCalibrator.load(DEFAULT_WEIGHTS_PW_JSON)
+            cal_pred = predict_fused_with_ci(
+                cal,
+                cal_pw,
+                feat_dict,
+                {"pw_win_rate": pw.pw_win_rate, "pw_margin_mean": pw.pw_margin_mean},
+                venue_accept_rate=pi_v,
+                alpha_pw=0.35,
+                venue_noise_ratio=noise_v,
+                venue_n_reviewers=n_rev,
+                recency_logit_offset=rec_off,
+                k_refs=len(ref_pids),
+                perm_std_overall=ranking.perm_std_overall,
+                seed=state["seed"],
+            )
+        else:
+            cal_pred = cal.predict_with_ci(
+                feat_dict,
+                venue_accept_rate=pi_v,
+                venue_noise_ratio=noise_v,
+                venue_n_reviewers=n_rev,
+                recency_logit_offset=rec_off,
+                k_refs=len(ref_pids),
+                perm_std_overall=ranking.perm_std_overall,
+                seed=state["seed"],
+            )
+        pos = classify_positioning(
+            cal_pred["p_accept"],
+            pi_v,
+            fatal_flaw_severity=c_dos.dossier.get("fatal_flaw_severity"),
+            champion_strength=c_dos.dossier.get("champion_strength"),
+        )
+        label = str(pos.get("label", "Unknown"))
+        return label in ("Accept", "Strong Accept"), label, float(cal_pred["p_accept"])
+    except Exception:
+        # Fail-open toward running Stage 2 if quick check cannot resolve
+        return True, "Unknown", 0.0
+
+
+def _auto_fetch_oral_refs(
+    work_dir: Path,
+    state: dict[str, Any],
+    cand_title: str,
+    cand_text: str,
+    k: int = 10,
+) -> Path | None:
+    """Attempt to auto-fetch top-tier (award/oral/spotlight) peers from bundled presets."""
+    try:
+        from p_accept.presets import download_preset_peers, search_preset_peers
+
+        preset_entry, matches = search_preset_peers(
+            cand_text,
+            state["venue"],
+            target_year=state.get("year"),
+            ref_year=state.get("ref_year"),
+            top_k=120,
+            candidate_title=cand_title,
+            balanced_tiers=False,
+            include_sister_venues=True,
+        )
+        if not preset_entry or not matches:
+            return None
+        top_tiers = {"award", "oral", "spotlight"}
+        top_matches = [m for m in matches if str(m.get("tier") or "").lower() in top_tiers]
+        if len(top_matches) < 3:
+            return None
+        # Prioritize award > oral > spotlight while preserving similarity order within tier
+        tier_rank = {"award": 0, "oral": 1, "spotlight": 2}
+        top_matches.sort(key=lambda m: (tier_rank.get(str(m.get("tier") or "").lower(), 9), -float(m.get("similarity", 0.0))))
+        oral_cache_dir = work_dir / "oral_refs"
+        dl = download_preset_peers(preset_entry, top_matches, k=k, cache_dir=oral_cache_dir, max_attempts=40)
+        if len(dl.get("pdf_paths") or []) >= 3:
+            return oral_cache_dir
+        return None
+    except Exception:
+        return None
+
+
 def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
     from p_accept.cli import _load_candidate
 
@@ -713,27 +838,66 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
 
     oral_dir = work_dir / "stage_oral_a"
     oral_dir.mkdir(parents=True, exist_ok=True)
-    if not args.oral_refs_dir:
-        manifest = {"stage": "stage_oral_a", "triggered": False, "reason": "no_oral_refs_dir", "tasks": []}
+    if getattr(args, "no_oral", False):
+        manifest = {"stage": "stage_oral_a", "triggered": False, "reason": "disabled", "tasks": []}
         (oral_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        print("Stage 2 Oral/DP skipped (no --oral-refs-dir supplied).")
+        print("Stage 2 Oral/DP skipped (--no-oral explicitly set).")
+        return 0
+
+    should_trigger, s1_label, s1_prob = _check_stage1_triggers_oral(state, ckpt)
+    if not should_trigger:
+        manifest = {
+            "stage": "stage_oral_a",
+            "triggered": False,
+            "reason": "below_threshold",
+            "stage1_label": s1_label,
+            "stage1_p_accept": round(s1_prob, 4),
+            "tasks": [],
+        }
+        (oral_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"Stage 2 Oral/DP not triggered (Stage 1 verdict: {s1_label}, P(Accept)={s1_prob*100:.1f}%).")
         return 0
 
     cand_path = Path(state["candidate_path"])
     cand = _load_candidate(cand_path)
+    cand_snippet = f"{cand.title}\n{cand.abstract or cand.raw_text[:2500]}"
+
+    oral_refs_dir: Path | None = Path(args.oral_refs_dir).resolve() if args.oral_refs_dir else None
+    if oral_refs_dir is None:
+        oral_refs_dir = _auto_fetch_oral_refs(work_dir, state, cand.title or "", cand_snippet, k=10)
+
+    if oral_refs_dir is None:
+        manifest = {
+            "stage": "stage_oral_a",
+            "triggered": False,
+            "reason": "missing_oral_refs_dir",
+            "stage1_label": s1_label,
+            "stage1_p_accept": round(s1_prob, 4),
+            "tasks": [],
+        }
+        (oral_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(
+            f"[STAGE 2 ORAL/DP REQUIRED] Stage 1 reached {s1_label} (P(Accept)={s1_prob*100:.1f}%), "
+            f"so Stage 2 Best-Paper/Distinguished-Paper/Oral evaluation is REQUIRED by default, "
+            f"but no --oral-refs-dir was supplied and bundled presets for {state['venue']} lack award/oral PDFs. "
+            f"Assemble 10 Best/Distinguished/Oral PDFs into a folder and re-run with --oral-refs-dir <dir> "
+            f"(or pass --no-oral only with explicit user approval)."
+        )
+        return 2
+
     oral_refs = load_local_pdf_dir(
-        Path(args.oral_refs_dir).resolve(),
+        oral_refs_dir,
         venue=state["venue"],
         limit=10,
-        candidate_text=f"{cand.title}\n{cand.abstract or cand.raw_text[:2500]}",
+        candidate_text=cand_snippet,
         strategy="topic_matched",
         seed=state["seed"],
     )
     if len(oral_refs) < 3:
         manifest = {"stage": "stage_oral_a", "triggered": False, "reason": "insufficient_oral_peers", "tasks": []}
         (oral_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        print(f"Stage 2 Oral/DP skipped (only {len(oral_refs)} PDFs found in {args.oral_refs_dir}).")
-        return 0
+        print(f"[STAGE 2 ORAL/DP REQUIRED] Only {len(oral_refs)} valid PDFs found in {oral_refs_dir} (need >= 3, target 10).")
+        return 2
 
     stage_oral_a_meta = _write_stage_a_manifest(
         work_dir=work_dir,
@@ -746,7 +910,7 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
         use_vision=not state["no_vision"],
         ckpt=ckpt,
     )
-    state["oral_refs_dir"] = str(Path(args.oral_refs_dir).resolve())
+    state["oral_refs_dir"] = str(oral_refs_dir)
     state["oral_ref_paper_ids"] = [r.paper_id for r in oral_refs]
     state["stage_oral_a"] = stage_oral_a_meta
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -1030,9 +1194,10 @@ def register_subagent_parser(subparsers: Any) -> None:
     p_c.add_argument("--work-dir", required=True)
     p_c.set_defaults(func=cmd_subagent_prepare_c)
 
-    p_oa = ss.add_parser("prepare-stage-oral", help="Ingest Stage C and prepare Stage 2 Oral/DP Stage A manifest")
+    p_oa = ss.add_parser("prepare-stage-oral", help="Ingest Stage C and prepare Stage 2 Oral/DP Stage A manifest (required by default on Accept/Strong Accept)")
     p_oa.add_argument("--work-dir", required=True)
     p_oa.add_argument("--oral-refs-dir", default=None)
+    p_oa.add_argument("--no-oral", action="store_true", help="Explicitly skip Stage 2 Oral/DP standing (requires user approval)")
     p_oa.set_defaults(func=cmd_subagent_prepare_oral)
 
     p_ob = ss.add_parser("prepare-stage-oral-b", help="Ingest Stage 2 Oral A and emit Stage 2 Oral B manifest")
