@@ -598,6 +598,8 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
     state = {
         "candidate_path": str(cand_path),
         "refs_dir": str(refs_dir),
+        "oral_refs_dir": str(Path(args.oral_refs_dir).resolve()) if getattr(args, "oral_refs_dir", None) else None,
+        "no_oral": bool(getattr(args, "no_oral", False)),
         "venue": args.venue,
         "year": args.year,
         "ref_year": args.ref_year,
@@ -624,6 +626,31 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
         f"  Stage A manifest: {work_dir / 'stage_a' / 'manifest.json'} "
         f"({manifest['pending_tasks']}/{manifest['total_tasks']} pending)"
     )
+    if not state["no_oral"] and not state["oral_refs_dir"]:
+        # Check upfront whether bundled presets can auto-fetch Stage 2 award/oral peers
+        has_preset_oral = False
+        try:
+            from p_accept.presets import search_preset_peers
+            _pe, _ms = search_preset_peers(
+                cand.title or "",
+                args.venue,
+                target_year=args.year,
+                ref_year=args.ref_year,
+                top_k=80,
+                candidate_title=cand.title or "",
+                balanced_tiers=False,
+                include_sister_venues=True,
+            )
+            has_preset_oral = sum(1 for m in _ms if str(m.get("tier") or "").lower() in {"award", "oral", "spotlight"}) >= 3
+        except Exception:
+            has_preset_oral = False
+        if not has_preset_oral:
+            print(
+                f"  [STAGE 2 HEADS-UP] Bundled presets for {args.venue} do not yet tag Best/Distinguished/Oral papers. "
+                f"Stage 2 is REQUIRED by default whenever Stage 1 reaches Accept/Strong Accept — please download 10 recent "
+                f"Best/Distinguished/Oral PDFs into a shared folder now and pass --oral-refs-dir <dir> to prepare-stage-oral "
+                f"(or re-run init with --oral-refs-dir <dir>)."
+            )
     return 0
 
 
@@ -838,7 +865,7 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
 
     oral_dir = work_dir / "stage_oral_a"
     oral_dir.mkdir(parents=True, exist_ok=True)
-    if getattr(args, "no_oral", False):
+    if getattr(args, "no_oral", False) or state.get("no_oral", False):
         manifest = {"stage": "stage_oral_a", "triggered": False, "reason": "disabled", "tasks": []}
         (oral_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         print("Stage 2 Oral/DP skipped (--no-oral explicitly set).")
@@ -862,7 +889,8 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
     cand = _load_candidate(cand_path)
     cand_snippet = f"{cand.title}\n{cand.abstract or cand.raw_text[:2500]}"
 
-    oral_refs_dir: Path | None = Path(args.oral_refs_dir).resolve() if args.oral_refs_dir else None
+    raw_oral_dir = args.oral_refs_dir or state.get("oral_refs_dir")
+    oral_refs_dir: Path | None = Path(raw_oral_dir).resolve() if raw_oral_dir else None
     if oral_refs_dir is None:
         oral_refs_dir = _auto_fetch_oral_refs(work_dir, state, cand.title or "", cand_snippet, k=10)
 
@@ -1160,6 +1188,8 @@ def register_subagent_parser(subparsers: Any) -> None:
     p_init = ss.add_parser("init", help="Initialize blind Stage A manifest and montages")
     p_init.add_argument("--candidate", required=True)
     p_init.add_argument("--refs-dir", default=None)
+    p_init.add_argument("--oral-refs-dir", default=None, help="Optional pre-fetched Stage 2 Best/Distinguished/Oral pool directory")
+    p_init.add_argument("--no-oral", action="store_true", help="Explicitly disable Stage 2 Oral/DP standing (requires user approval)")
     p_init.add_argument("--venue", required=True)
     p_init.add_argument("--year", type=int, default=None)
     p_init.add_argument("--ref-year", type=int, default=None)
