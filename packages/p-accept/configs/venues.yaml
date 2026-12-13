@@ -163,9 +163,23 @@ venues:
     default_accept_rate: 0.220
     noise_ratio_v: 2.35
     n_reviewers: 3.5
+    sister_venues: ["FSE", "ASE", "ISSTA"]
     by_year:
       2025: {accept_rate: 0.220, note: "Historical ICSE research-track acceptance rate (~21-23%)"}
       2026: {accept_rate: 0.220, note: "Historical ICSE research-track acceptance rate (~21-23%)"}
+      2027: {accept_rate: 0.220, note: "Estimated from recent ICSE research-track rates"}
+  ICSE-SEIP:
+    full_name: "IEEE/ACM International Conference on Software Engineering — Software Engineering in Practice"
+    domain: "software_engineering"
+    open_review: false
+    default_accept_rate: 0.280
+    noise_ratio_v: 2.40
+    n_reviewers: 3.5
+    sister_venues: ["ICSE", "FSE", "ASE", "ISSTA"]
+    by_year:
+      2025: {accept_rate: 0.280, note: "Historical ICSE-SEIP acceptance rate (~26-30%)"}
+      2026: {accept_rate: 0.280, note: "Historical ICSE-SEIP acceptance rate (~26-30%)"}
+      2027: {accept_rate: 0.280, note: "Estimated from recent ICSE-SEIP acceptance rates"}
   FSE:
     full_name: "ACM International Conference on the Foundations of Software Engineering"
     domain: "software_engineering"
@@ -173,6 +187,7 @@ venues:
     default_accept_rate: 0.225
     noise_ratio_v: 2.30
     n_reviewers: 3.5
+    sister_venues: ["ICSE", "ASE", "ISSTA"]
     by_year:
       2025: {accept_rate: 0.225, note: "Historical FSE research-track acceptance rate (~20-24%)"}
       2026: {accept_rate: 0.225, note: "Historical FSE research-track acceptance rate (~20-24%)"}
@@ -183,6 +198,7 @@ venues:
     default_accept_rate: 0.225
     noise_ratio_v: 2.35
     n_reviewers: 3.5
+    sister_venues: ["ICSE", "FSE", "ISSTA"]
     by_year:
       2025: {accept_rate: 0.225, note: "Historical ASE research-track acceptance rate (~21-24%)"}
       2026: {accept_rate: 0.225, note: "Historical ASE research-track acceptance rate (~21-24%)"}

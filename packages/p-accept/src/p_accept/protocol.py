@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import hashlib
+import json
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
@@ -23,9 +25,37 @@ STANDARD_MIN_PERMUTATIONS = 3
 STANDARD_PIPELINE = "v2"
 STANDARD_REF_SELECTION = "topic_matched"
 MIN_PEER_PAGES = 4
-MIN_MEAN_TOPIC_SIMILARITY = 0.035
-LOW_PEER_SIM_THRESHOLD = 0.015
-MAX_LOW_SIM_PEERS = 5
+MIN_MEAN_TOPIC_SIMILARITY = 0.085
+LOW_PEER_SIM_THRESHOLD = 0.040
+MAX_LOW_SIM_PEERS = 3
+
+# Patterns used to detect unrefereed preprints vs. verified conference/journal acceptances
+_UNVERIFIED_PREPRINT_RE = re.compile(
+    r"(?i)(?:"
+    r"\barxiv\s*:\s*\d{4}\.\d{4,5}(?:v\d+)?\b|"
+    r"\bpreprint\.?\s*(?:under\s+review|work\s+in\s+progress)?\b|"
+    r"\bunder\s+review\s+as\s+a\s+conference\s+paper\b|"
+    r"\bsubmitted\s+to\b"
+    r")"
+)
+_ACCEPTED_VENUE_EVIDENCE_RE = re.compile(
+    r"(?i)(?:"
+    r"published\s+as\s+a\s+conference\s+paper|"
+    r"accepted\s+(?:at|to|by|for\s+publication\s+in)|"
+    r"to\s+appear\s+in|"
+    r"proceedings\s+of\s+the\b|"
+    r"proc\.\s*acm\s+softw\.\s*eng\.|"
+    r"pacmse|"
+    r"ieee/acm\s+international\s+conference|"
+    r"acm\s+sigsoft|"
+    r"acm\s+isbn|97[89]-[0-9]-[0-9]{3,5}-[0-9]{3,5}|"
+    r"10\.(?:1145|1109)/|"
+    r"permission\s+to\s+make\s+digital\s+or\s+hard\s+copies|"
+    r"©\s*\d{4}\s*(?:ieee|acm|association\s+for\s+computing|copyright\s+held\s+by)|"
+    r"\b(?:ICSE|ICSE-SEIP|FSE|ESEC/FSE|ASE|ISSTA|ICLR|NeurIPS|ICML|COLM|AAAI|CVPR|ICCV|ECCV|ACL|EMNLP|ISCA|ASPLOS|MICRO|HPCA|OSDI|SOSP|SIGMOD|VLDB|DAC|CHI|CCS|PLDI|OOPSLA|POPL|TOSEM|TSE)\s*['’\-]?\s*(?:20)?2[0-9]\b"
+    r")"
+)
+_VERIFIED_PROVENANCE_TAGS = {"official pdf", "arxiv verified", "verified accepted", "preset verified"}
 
 
 @dataclass
@@ -50,6 +80,7 @@ class PoolAuditResult:
     rejected_duplicates: list[str] = field(default_factory=list)
     rejected_self_matches: list[str] = field(default_factory=list)
     rejected_short_pdfs: list[str] = field(default_factory=list)
+    rejected_unverified_preprints: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
     low_relevance: bool = False
 
@@ -119,6 +150,70 @@ def _snippet(paper: RawPaper) -> str:
     return f"{paper.title}\n{base}".strip()
 
 
+def _load_provenance_map(refs: list[RawPaper]) -> dict[str, dict[str, Any]]:
+    """Load optional peer_provenance.json sidecars next to local reference PDFs."""
+    prov_map: dict[str, dict[str, Any]] = {}
+    seen_dirs: set[Path] = set()
+    for r in refs:
+        if not r.source_path:
+            continue
+        parent = Path(r.source_path).parent
+        if parent in seen_dirs:
+            continue
+        seen_dirs.add(parent)
+        prov_file = parent / "peer_provenance.json"
+        if not prov_file.exists():
+            continue
+        try:
+            data = json.loads(prov_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        entries = data if isinstance(data, list) else (data.get("peers") or data.get("records") or [])
+        if isinstance(entries, dict):
+            for k, v in entries.items():
+                if isinstance(v, dict):
+                    prov_map[Path(k).name.casefold()] = v
+        elif isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                fname = item.get("filename") or item.get("file") or item.get("path") or ""
+                if fname:
+                    prov_map[Path(str(fname)).name.casefold()] = item
+    return prov_map
+
+
+def _is_unverified_preprint(paper: RawPaper, prov_map: dict[str, dict[str, Any]]) -> bool:
+    """Return True if a peer looks like an unrefereed preprint lacking acceptance evidence."""
+    # 1. Explicit provenance from preset catalog or peer_provenance.json takes precedence
+    meta_prov = str((paper.metadata or {}).get("provenance") or "").strip().casefold()
+    if meta_prov in _VERIFIED_PROVENANCE_TAGS:
+        return False
+    if paper.source_path:
+        fname = Path(paper.source_path).name.casefold()
+        rec = prov_map.get(fname)
+        if rec:
+            rec_prov = str(rec.get("provenance") or rec.get("status") or "").strip().casefold()
+            if rec_prov in _VERIFIED_PROVENANCE_TAGS or rec.get("verified_accepted") is True:
+                return False
+            if rec_prov in {"arxiv preprint", "unverified preprint", "preprint"}:
+                return True
+
+    # 2. Inspect preamble/header text (first ~3500 chars) for acceptance vs. preprint cues
+    head = (paper.raw_text or "")[:3500]
+    fname_str = Path(paper.source_path).name if paper.source_path else paper.paper_id
+    if _ACCEPTED_VENUE_EVIDENCE_RE.search(head):
+        return False
+
+    # Flag as unverified preprint if it carries arXiv/under-review markers without acceptance evidence
+    if _UNVERIFIED_PREPRINT_RE.search(head):
+        return True
+    # Also flag bare arXiv-ID filenames (e.g., 2611.11192.pdf) with no venue/proceedings evidence
+    if re.search(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", fname_str):
+        return True
+    return False
+
+
 def audit_reference_pool(
     candidate: RawPaper,
     refs: list[RawPaper],
@@ -127,16 +222,19 @@ def audit_reference_pool(
     ref_selection: str = STANDARD_REF_SELECTION,
     min_pages: int = MIN_PEER_PAGES,
     min_mean_similarity: float = MIN_MEAN_TOPIC_SIMILARITY,
+    reject_unverified_preprints: bool = True,
 ) -> PoolAuditResult:
-    """Audit reference peers for self-leakage, duplicates, page validity, and subfield relevance."""
+    """Audit reference peers for self-leakage, duplicates, page validity, accepted-venue provenance, and subfield relevance."""
     cand_hash = _paper_content_hash(candidate)
     cand_snip = _snippet(candidate)
+    prov_map = _load_provenance_map(refs)
 
     seen_hashes: set[str] = set()
     valid_refs: list[RawPaper] = []
     rejected_dups: list[str] = []
     rejected_self: list[str] = []
     rejected_short: list[str] = []
+    rejected_preprints: list[str] = []
     hashes_for_valid: list[str] = []
     pages_for_valid: list[int] = []
 
@@ -151,6 +249,9 @@ def audit_reference_pool(
         n_pages = _pdf_page_count(r.source_path)
         if r.source_path and Path(r.source_path).suffix.lower() == ".pdf" and 0 < n_pages < min_pages:
             rejected_short.append(f"{r.paper_id} ({n_pages}p)")
+            continue
+        if reject_unverified_preprints and _is_unverified_preprint(r, prov_map):
+            rejected_preprints.append(r.paper_id)
             continue
         seen_hashes.add(rh)
         valid_refs.append(r)
@@ -200,10 +301,15 @@ def audit_reference_pool(
         issues.append(f"Removed {len(rejected_dups)} duplicate peer PDF(s): {', '.join(rejected_dups[:4])}")
     if rejected_short:
         issues.append(f"Removed {len(rejected_short)} non-paper/short PDF(s) (<{min_pages} pages): {', '.join(rejected_short[:4])}")
+    if rejected_preprints:
+        issues.append(
+            f"Removed {len(rejected_preprints)} unverified preprint(s) with no verified conference/journal acceptance evidence: "
+            f"{', '.join(rejected_preprints[:4])}. Replace with genuinely accepted peers from the target venue or same-tier sister venues."
+        )
     if len(filtered_refs) < required_k:
         issues.append(
             f"Only {len(filtered_refs)}/{required_k} unique valid prior-year accepted peers available "
-            f"(Standard Protocol requires at least {required_k})"
+            f"(Standard Protocol requires at least {required_k}; same-tier sister-venue accepted papers are allowed)"
         )
 
     low_relevance = False
@@ -213,7 +319,7 @@ def audit_reference_pool(
             issues.append(
                 f"Reference pool failed same-field relevance check (mean TF-IDF cosine={mean_sim:.3f} < {min_mean_similarity:.3f}, "
                 f"{low_sim_count}/{len(filtered_refs)} peers below {LOW_PEER_SIM_THRESHOLD:.3f}). "
-                f"Do not evaluate against unrelated/off-topic papers."
+                f"Use genuinely accepted same-subfield peers from the target venue or same-tier sister venues."
             )
 
     return PoolAuditResult(
@@ -224,6 +330,7 @@ def audit_reference_pool(
         rejected_duplicates=rejected_dups,
         rejected_self_matches=rejected_self,
         rejected_short_pdfs=rejected_short,
+        rejected_unverified_preprints=rejected_preprints,
         issues=issues,
         low_relevance=low_relevance,
     )

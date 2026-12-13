@@ -25,9 +25,34 @@ _VENUES = {
         "NeurIPS", "ICLR", "ICML", "CVPR", "ICCV", "ECCV", "ACL", "EMNLP",
         "AAAI", "COLM", "KDD", "ISCA", "ASPLOS", "MICRO", "HPCA", "DAC",
         "OSDI", "SOSP", "SIGMOD", "CHI", "CCS",
+        "ICSE", "ICSE-SEIP", "FSE", "ASE", "ISSTA",
     )
 }
 _VENUES["nips"] = "NeurIPS"
+_VENUES["esec/fse"] = "FSE"
+
+# Same-tier peer conference equivalence groups for topic-matched pool supplementation
+SISTER_VENUE_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("ICSE", "ICSE-SEIP", "FSE", "ASE", "ISSTA"),
+    ("ICLR", "NeurIPS", "ICML", "COLM"),
+    ("ISCA", "ASPLOS", "MICRO", "HPCA"),
+    ("CVPR", "ICCV", "ECCV"),
+    ("ACL", "EMNLP"),
+    ("OSDI", "SOSP"),
+    ("DAC", "ICCAD", "DATE", "ASP-DAC"),
+)
+
+_SISTER_VENUE_MAP: dict[str, tuple[str, ...]] = {
+    v.casefold(): tuple(other for other in grp if other != v)
+    for grp in SISTER_VENUE_GROUPS
+    for v in grp
+}
+
+
+def get_sister_venues(venue: str) -> list[str]:
+    """Return same-tier sister conferences for ``venue`` (excluding itself)."""
+    norm = normalize_venue_name(venue)
+    return list(_SISTER_VENUE_MAP.get(norm.casefold(), ()))
 _ATOM = {"atom": "http://www.w3.org/2005/Atom"}
 _FEATURED_TIERS = {"oral", "spotlight"}
 _HTTP_ERRORS = (OSError, ValueError, http.client.HTTPException)
@@ -99,52 +124,114 @@ def search_preset_peers(
     top_k: int = 25,
     candidate_title: str = "",
     balanced_tiers: bool = True,
+    include_sister_venues: bool = True,
+    min_target_mean_sim: float = 0.12,
 ) -> tuple[dict | None, list[dict]]:
-    """Rank the accepted catalog by local TF-IDF cosine similarity."""
-    preset = resolve_preset(venue, target_year=target_year, ref_year=ref_year)
-    if preset is None or top_k <= 0:
-        return preset, []
-    papers = load_preset_papers(preset)
-    if not papers:
-        return preset, []
+    """Rank accepted catalogs by local TF-IDF cosine similarity.
 
-    documents = []
-    for paper in papers:
-        title = paper.get("title") or ""
-        keywords = paper.get("keywords") or ""
-        if isinstance(keywords, list):
-            keywords = " ".join(keywords)
-        documents.append(f"{title} {title} {paper.get('area') or ''} {keywords}")
-    query = f"{candidate_title} {candidate_title} {candidate_text[:3000]}"
-    vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=25000)
-    try:
-        matrix = vectorizer.fit_transform(documents)
-    except ValueError as exc:
-        if "empty vocabulary" not in str(exc):
-            raise
-        scores = np.zeros(len(papers))
-    else:
-        scores = (vectorizer.transform([query]) @ matrix.T).toarray().ravel()
+    Searches the target venue's prior-year verified catalog first; when
+    ``include_sister_venues`` is enabled and the target venue lacks a catalog
+    or yields low subfield similarity (< ``min_target_mean_sim``) / fewer than
+    ``top_k`` matches, supplements with same-tier sister venues so the peer
+    pool stays both verified-accepted and subfield-matched.
+    """
+    if top_k <= 0:
+        return resolve_preset(venue, target_year=target_year, ref_year=ref_year), []
 
-    tiers = {paper.get("tier") for paper in papers}
-    cap = max(3, int(round(0.30 * top_k))) if (
-        balanced_tiers and "poster" in tiers and tiers & _FEATURED_TIERS
-    ) else top_k
-    candidate_tokens = title_tokens(candidate_title)
-    matches = []
-    featured = 0
-    for i in np.argsort(-scores, kind="stable"):
-        paper = papers[i]
-        if candidate_tokens and title_jaccard(candidate_tokens, title_tokens(paper.get("title") or "")) >= 0.80:
-            continue
-        if paper.get("tier") in _FEATURED_TIERS:
-            if featured >= cap:
+    primary_preset = resolve_preset(venue, target_year=target_year, ref_year=ref_year)
+    catalogs: list[tuple[dict, bool]] = []
+    if primary_preset is not None:
+        catalogs.append((primary_preset, True))
+
+    if include_sister_venues:
+        for sister in get_sister_venues(venue):
+            sp = resolve_preset(sister, target_year=target_year, ref_year=ref_year)
+            if sp is not None and all(
+                (sp["venue"], sp["year"]) != (c["venue"], c["year"]) for c, _ in catalogs
+            ):
+                catalogs.append((sp, False))
+
+    if not catalogs:
+        return None, []
+
+    def _rank_catalogs(selected: list[tuple[dict, bool]]) -> list[dict]:
+        tagged_papers: list[tuple[dict, bool]] = []
+        for cat_entry, is_primary in selected:
+            for p in load_preset_papers(cat_entry):
+                tagged_papers.append((
+                    {
+                        **p,
+                        "venue": p.get("venue") or cat_entry["venue"],
+                        "year": p.get("year") or cat_entry["year"],
+                        "provenance": p.get("provenance") or "Preset Verified",
+                    },
+                    is_primary,
+                ))
+        if not tagged_papers:
+            return []
+
+        documents = []
+        for paper, _ in tagged_papers:
+            title = paper.get("title") or ""
+            keywords = paper.get("keywords") or ""
+            if isinstance(keywords, list):
+                keywords = " ".join(keywords)
+            documents.append(f"{title} {title} {paper.get('area') or ''} {keywords}")
+        query = f"{candidate_title} {candidate_title} {candidate_text[:3000]}"
+        vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=25000)
+        try:
+            matrix = vectorizer.fit_transform(documents)
+        except ValueError as exc:
+            if "empty vocabulary" not in str(exc):
+                raise
+            scores = np.zeros(len(tagged_papers))
+        else:
+            scores = (vectorizer.transform([query]) @ matrix.T).toarray().ravel()
+
+        # Slight tie-break boost (+0.02) for exact target venue when similarity is comparable
+        rank_scores = np.array(
+            [float(s) + (0.02 if is_p else 0.0) for s, (_, is_p) in zip(scores, tagged_papers)],
+            dtype=float,
+        )
+
+        tiers = {paper.get("tier") for paper, _ in tagged_papers}
+        cap = max(3, int(round(0.30 * top_k))) if (
+            balanced_tiers and "poster" in tiers and tiers & _FEATURED_TIERS
+        ) else top_k
+        candidate_tokens = title_tokens(candidate_title)
+        seen_titles: set[str] = set()
+        matches = []
+        featured = 0
+        for i in np.argsort(-rank_scores, kind="stable"):
+            paper, _ = tagged_papers[i]
+            p_tokens = title_tokens(paper.get("title") or "")
+            if candidate_tokens and title_jaccard(candidate_tokens, p_tokens) >= 0.80:
                 continue
-            featured += 1
-        matches.append({**paper, "similarity": round(float(scores[i]), 4)})
-        if len(matches) == top_k:
-            break
-    return preset, matches
+            tkey = " ".join(sorted(p_tokens))
+            if tkey and tkey in seen_titles:
+                continue
+            if paper.get("tier") in _FEATURED_TIERS:
+                if featured >= cap:
+                    continue
+                featured += 1
+            seen_titles.add(tkey)
+            matches.append({**paper, "similarity": round(float(scores[i]), 4)})
+            if len(matches) == top_k:
+                break
+        return matches
+
+    # Try primary target venue alone first; expand to sister venues if absent or subfield-thin
+    if primary_preset is not None:
+        primary_matches = _rank_catalogs([(primary_preset, True)])
+        top10 = primary_matches[: min(10, len(primary_matches))]
+        mean_top10 = float(np.mean([m["similarity"] for m in top10])) if top10 else 0.0
+        if not include_sister_venues or len(catalogs) == 1 or (
+            len(primary_matches) >= top_k and mean_top10 >= min_target_mean_sim
+        ):
+            return primary_preset, primary_matches
+
+    expanded_matches = _rank_catalogs(catalogs)
+    return primary_preset or catalogs[0][0], expanded_matches
 
 
 def _read_url(url: str, timeout: int) -> bytes:
