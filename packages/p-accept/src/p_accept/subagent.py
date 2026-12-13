@@ -953,9 +953,10 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
                 s2_lines.append(f"| **{d_name.replace('_', ' ').title()}** | **{d_pct:.1f}%** | {stage2_summary['dim_mean_ranks'][d_name]:.2f} |")
             s2_lines.extend(["", "| DP Anchor Peer | Outcome | Margin | Verdict Summary |", "| :--- | :---: | :---: | :--- |"])
             for ad in stage2_summary["pairwise_anchor_details"]:
-                out_lbl = "WIN" if ad.get("win_credit", 0.0) > 0.5 else ("TIE" if ad.get("win_credit", 0.0) == 0.5 else "LOSS")
+                out_lbl = str(ad.get("outcome", "TIE")).upper()
+                margin_val = float(ad.get("cand_margin", 0.0))
                 s2_lines.append(
-                    f"| `{ad.get('ref_key', '')}` | **{out_lbl}** | `{ad.get('margin', 0.0):+.1f}` | {ad.get('verdict_reason', '')} |"
+                    f"| `{ad.get('ref_key', '')}` | **{out_lbl}** | `{margin_val:+.1f}` | {ad.get('verdict_reason', '')} |"
                 )
             md_path.write_text(md_path.read_text(encoding="utf-8") + "\n".join(s2_lines) + "\n", encoding="utf-8")
         print(
