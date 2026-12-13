@@ -951,10 +951,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_skill.add_argument("--home", default=None, help="Optional custom home directory override (useful for testing)")
     p_skill.set_defaults(func=cmd_install_skill)
 
+    from p_accept.subagent import register_subagent_parser
+
+    register_subagent_parser(sub)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

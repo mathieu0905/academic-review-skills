@@ -59,7 +59,7 @@ def create_evaluator(
         return CodexCLIOfflineEvaluator(model=model)
     if provider in ("claude", "claude-cli"):
         return ClaudeCLIOfflineEvaluator(model=model)
-    if provider in ("antigravity", "workflow-cache"):
+    if provider in ("antigravity", "workflow-cache", "subagent"):
         return CachedOfflineEvaluator(provider=provider, model=model)
     return OpenAICompatOfflineEvaluator(
         model=model,

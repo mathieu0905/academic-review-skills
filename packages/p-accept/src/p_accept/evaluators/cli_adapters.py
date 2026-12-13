@@ -8,6 +8,7 @@ or browse the internet.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 import time
@@ -48,7 +49,7 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
             with tempfile.TemporaryDirectory(prefix="p_accept_codex_") as tmpdir:
                 out_file = Path(tmpdir) / "last_msg.txt"
                 cmd = [
-                    "codex",
+                    shutil.which("codex") or "codex",
                     "exec",
                     "--ephemeral",
                     "--skip-git-repo-check",
@@ -74,6 +75,8 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
                         input=full_prompt,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=self.timeout,
                         check=False,
                     )
@@ -128,7 +131,7 @@ class ClaudeCLIOfflineEvaluator(BaseOfflineEvaluator):
             t0 = time.perf_counter()
             with tempfile.TemporaryDirectory(prefix="p_accept_claude_") as tmpdir:
                 cmd = [
-                    "claude",
+                    shutil.which("claude") or "claude",
                     "-p",
                     "--tools",
                     "",
@@ -147,6 +150,8 @@ class ClaudeCLIOfflineEvaluator(BaseOfflineEvaluator):
                         cwd=tmpdir,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=self.timeout,
                         check=False,
                     )
