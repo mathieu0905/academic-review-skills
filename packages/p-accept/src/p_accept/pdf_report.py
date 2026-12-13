@@ -442,10 +442,10 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
             f"#{vm['overall_rank']:.1f} of {n_total} ({lift:.2f}× the venue's {pi_pct:.1f}% acceptance rate).{pw_clause}"
         )
 
-    # Part II — Strengths & Revisions
+    # Part II — Strengths & Revisions (show ALL recorded items, no artificial [:4] truncation)
     dos = vm["dossier"]
-    strengths = list(dos.get("key_strengths") or [])[:4]
-    weaknesses = list(dos.get("key_weaknesses_and_gaps") or [])[:4]
+    strengths = list(dos.get("key_strengths") or [])
+    weaknesses = list(dos.get("key_weaknesses_and_gaps") or [])
     strength_li = "".join(f'<li>{html.escape(str(s))}</li>' for s in strengths) or (
         f"<li>{'暂无记录的相对优势项。' if is_zh else 'No specific peer-advantage highlights recorded.'}</li>"
     )
@@ -462,7 +462,41 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
     flaw_s = _ZH_FLAW_LABELS.get(flaw_raw, flaw_raw or "—") if is_zh else (flaw_raw.replace("_", " ").title() or "—")
     flaw_r = html.escape(str(dos.get("fatal_flaw_reason") or ("未发现明显致命方法缺陷。" if is_zh else "No major methodological veto identified.")))
 
-    # Head-to-Head Peer Comparisons (Part II Section 04, clean editorial layout)
+    # Section 04 — Four-Dimension Forensic Audit (Full Stage A Dossier)
+    audit_fields = [
+        ("novelty_and_delta_audit", "创新性与增量边界审计" if is_zh else "Novelty & Delta Audit"),
+        ("methodology_and_rigor_audit", "方法论与技术严谨性审计" if is_zh else "Methodology & Rigor Audit"),
+        ("experimental_evidence_audit", "实验证据与评测充分性审计" if is_zh else "Experimental Evidence Audit"),
+        ("writing_and_presentation_audit", "写作结构与图表清晰度审计" if is_zh else "Writing & Presentation Audit"),
+    ]
+    forensic_blocks = []
+    for fkey, flabel in audit_fields:
+        fval = str(dos.get(fkey) or "").strip()
+        if fval:
+            forensic_blocks.append(
+                f'<div class="committee-block">'
+                f'  <div class="committee-head">{html.escape(flabel)}</div>'
+                f'  <p class="committee-body">{html.escape(fval)}</p>'
+                f'</div>'
+            )
+    forensic_section_html = ""
+    sec_idx = 4
+    if forensic_blocks:
+        forensic_section_html = f"""
+        <section class="ed-row">
+          <div class="ed-left">
+            <div class="ed-num">{sec_idx:02d}</div>
+            <div class="ed-title">{"四维深度审计" if is_zh else "Forensic Audit"}</div>
+            <div class="ed-sub">{"盲审对创新、方法、实验与写作的逐项技术拆解" if is_zh else "Detailed blind audit across novelty, rigor, evidence, and writing"}</div>
+          </div>
+          <div class="ed-right">
+            {"".join(forensic_blocks)}
+          </div>
+        </section>
+        """
+        sec_idx += 1
+
+    # Head-to-Head Peer Comparisons (with Verdict + Skeptic Critique + Advocate Case)
     pw_section_html = ""
     if has_pw:
         details = pw["anchor_details"]
@@ -487,8 +521,17 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
             margin = float(d.get("cand_margin", 0.0))
             peer_lbl = _clean_peer_name(str(d.get("ref_key", f"Peer #{idx_d+1}")))
             reason = html.escape(str(d.get("verdict_reason", "")).strip())
+            skeptic_txt = html.escape(str(d.get("skeptic_cand", "")).strip())
+            advocate_txt = html.escape(str(d.get("advocate_cand", "")).strip())
             mini_svg = _render_mini_margin_svg(margin, out_key)
             vs_prefix = "对比 " if is_zh else "vs. "
+            extra_crit = ""
+            if skeptic_txt:
+                sk_lbl = "反方挑刺（Skeptic 审稿攻击点）：" if is_zh else "Skeptic Critique: "
+                extra_crit += f'<p class="duel-sub"><strong>{sk_lbl}</strong>{skeptic_txt}</p>'
+            if advocate_txt:
+                ad_lbl = "正方辩护（Advocate 亮点）：" if is_zh else "Advocate Case: "
+                extra_crit += f'<p class="duel-sub"><strong>{ad_lbl}</strong>{advocate_txt}</p>'
             duel_blocks.append(
                 f'<div class="duel-item">'
                 f'  <div class="duel-head">'
@@ -499,12 +542,13 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
                 f'    </span>'
                 f'  </div>'
                 f'  <p class="duel-body">{reason}</p>'
+                f'  {extra_crit}'
                 f'</div>'
             )
         pw_section_html = f"""
         <section class="ed-row">
           <div class="ed-left">
-            <div class="ed-num">04</div>
+            <div class="ed-num">{sec_idx:02d}</div>
             <div class="ed-title">{"同行两两对抗" if is_zh else "Peer Duels"}</div>
             <div class="ed-sub">{html.escape(rec_sub)}<br/>{order_sub}</div>
           </div>
@@ -513,11 +557,88 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
           </div>
         </section>
         """
+        sec_idx += 1
+
+    # Stage 2: Top-Tier / Distinguished Paper (DP) Standing (when present in payload)
+    stage2_section_html = ""
+    s2 = payload.get("stage2_oral_standing")
+    if isinstance(s2, dict) and s2.get("n_oral_peers"):
+        s2_pct = float(s2.get("accepted_score_pct", 0.0))
+        s2_rk = float(s2.get("mean_rank_overall", 0.0))
+        s2_n = int(s2.get("n_oral_peers", 10))
+        s2_pw_wr = float(s2.get("pairwise_win_rate", 0.0))
+        s2_pw_mg = float(s2.get("pairwise_margin_mean", 0.0))
+        s2_gate = bool(s2.get("passes_strong_accept_gate", False))
+        gate_lbl = ("通过 (>50%)" if s2_gate else "未通过 (≤50%，封顶 Accept)") if is_zh else ("PASS (>50%)" if s2_gate else "CAPPED AT ACCEPT (≤50%)")
+        dim_rows = []
+        for dk, dp in (s2.get("dim_percentiles") or {}).items():
+            dr = (s2.get("dim_mean_ranks") or {}).get(dk, 0.0)
+            dim_rows.append(
+                f'<tr><td>{html.escape(dk.replace("_", " ").title())}</td>'
+                f'<td style="text-align:center;"><strong>{float(dp):.1f}%</strong></td>'
+                f'<td style="text-align:center;">#{float(dr):.2f} / {s2_n + 1}</td></tr>'
+            )
+        s2_duel_blocks = []
+        for idx_d, d in enumerate(s2.get("pairwise_anchor_details") or []):
+            out_raw = str(d.get("outcome") or "TIE").upper()
+            if out_raw == "TIE":
+                out_key, out_lbl, out_c = "TIE", ("平" if is_zh else "Tie"), INK["ochre"]
+            elif out_raw == "WIN":
+                out_key, out_lbl, out_c = "WIN", ("胜" if is_zh else "Win"), INK["green"]
+            else:
+                out_key, out_lbl, out_c = "LOSS", ("负" if is_zh else "Loss"), INK["crimson"]
+            margin = float(d.get("cand_margin", 0.0))
+            peer_lbl = _clean_peer_name(str(d.get("ref_key", f"DP #{idx_d+1}")))
+            reason = html.escape(str(d.get("verdict_reason", "")).strip())
+            skeptic_txt = html.escape(str(d.get("skeptic_cand", "")).strip())
+            mini_svg = _render_mini_margin_svg(margin, out_key)
+            vs_prefix = "对比获奖论文 " if is_zh else "vs. Award Peer "
+            sk_html = (
+                f'<p class="duel-sub"><strong>{"反方挑刺（DP 审稿视角）：" if is_zh else "DP Skeptic Critique: "}</strong>{skeptic_txt}</p>'
+                if skeptic_txt else ""
+            )
+            s2_duel_blocks.append(
+                f'<div class="duel-item">'
+                f'  <div class="duel-head">'
+                f'    <span class="duel-peer">{vs_prefix}{html.escape(peer_lbl)}</span>'
+                f'    <span class="duel-score">{mini_svg}<strong style="color:{out_c};">{out_lbl} ({margin:+.1f})</strong></span>'
+                f'  </div>'
+                f'  <p class="duel-body">{reason}</p>'
+                f'  {sk_html}'
+                f'</div>'
+            )
+        s2_summary_p = (
+            f"在 {s2_n} 篇同领域获奖论文（Best / Distinguished Paper）池中，本稿 <strong>Accepted Score = {s2_pct:.1f}%</strong>"
+            f"（综合均排 <strong>#{s2_rk:.2f} / {s2_n + 1}</strong>），DP Pairwise 胜率 <strong>{s2_pw_wr:.1f}%</strong>（净胜 <code>{s2_pw_mg:+.2f}</code>），"
+            f"Strong Accept 门控：<strong>{gate_lbl}</strong>。"
+            if is_zh else
+            f"Against {s2_n} disjoint Best/Distinguished Papers, this draft achieves <strong>Accepted Score {s2_pct:.1f}%</strong> "
+            f"(Mean Rank <strong>#{s2_rk:.2f} / {s2_n + 1}</strong>), DP Pairwise Win Rate <strong>{s2_pw_wr:.1f}%</strong> (margin <code>{s2_pw_mg:+.2f}</code>), "
+            f"Strong Accept Gate: <strong>{gate_lbl}</strong>."
+        )
+        stage2_section_html = f"""
+        <section class="ed-row">
+          <div class="ed-left">
+            <div class="ed-num">{sec_idx:02d}</div>
+            <div class="ed-title">{"Stage 2 获奖池对决" if is_zh else "Stage 2 Award Standing"}</div>
+            <div class="ed-sub">{f"对比 {s2_n} 篇最新 Best / Distinguished Paper" if is_zh else f"vs. {s2_n} Best / Distinguished Papers"}</div>
+          </div>
+          <div class="ed-right">
+            <p class="committee-body" style="margin-bottom:10px;">{s2_summary_p}</p>
+            <table class="s2-table">
+              <thead><tr><th>{"维度" if is_zh else "Dimension"}</th><th style="text-align:center;">{"DP 百分位" if is_zh else "DP Percentile"}</th><th style="text-align:center;">{"均排" if is_zh else "Mean Rank"}</th></tr></thead>
+              <tbody>{"".join(dim_rows)}</tbody>
+            </table>
+            {"".join(s2_duel_blocks)}
+          </div>
+        </section>
+        """
+        sec_idx += 1
 
     # Quiet Reference Pool section (when present in audit)
     ref_section_html = ""
     if audit and audit.get("references"):
-        sec_num = "05" if has_pw else "04"
+        sec_num = f"{sec_idx:02d}"
         ref_items = "".join(
             f'<li><span class="ref-n">{i:02d}</span><span>{html.escape(_clean_peer_name(str(r.get("title") or r.get("paper_id") or "")))}</span></li>'
             for i, r in enumerate(audit["references"], start=1)
@@ -984,6 +1105,43 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
     line-height: 1.48;
     color: {INK['light']};
   }}
+  .duel-sub {{
+    margin-top: 5px;
+    font-size: 9.2pt;
+    line-height: 1.48;
+    color: {INK['muted']};
+  }}
+  .s2-table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 12px;
+    font-size: 9.2pt;
+  }}
+  .s2-table th, .s2-table td {{
+    border-bottom: 1px solid {INK['rule']};
+    padding: 4px 6px;
+    text-align: left;
+  }}
+  .s2-table th {{
+    color: {INK['muted']};
+    font-weight: 700;
+    font-size: 8.5pt;
+  }}
+  @media screen {{
+    body {{
+      background: #f4f3ef;
+      padding: 28px 16px 48px 16px;
+    }}
+    .part-one, .part-two {{
+      max-width: 860px;
+      margin: 0 auto 28px auto;
+      background: {INK['paper']};
+      padding: 36px 46px;
+      border: 1px solid {INK['rule']};
+      border-radius: 6px;
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+    }}
+  }}
 </style>
 </head>
 <body>
@@ -1090,7 +1248,9 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
     </div>
   </section>
 
+  {forensic_section_html}
   {pw_section_html}
+  {stage2_section_html}
   {ref_section_html}
 
   <footer class="fb-note">
@@ -1249,13 +1409,16 @@ def render_report_pdf(
     engine: str = "auto",
     lang: str = "en",
 ) -> str:
-    """Render an evaluation report payload into a 2-part editorial print PDF ('en' or 'zh')."""
+    """Render an evaluation report payload into BOTH standalone HTML (<out>.html) and editorial print PDF (<out>.pdf)."""
     out_path = Path(out_pdf)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    html_str = build_report_html(payload, lang=lang)
+    # Always write standalone editorial HTML alongside the PDF for easy browser sharing
+    out_path.with_suffix(".html").write_text(html_str, encoding="utf-8")
     chrome_bin = _find_chrome_binary() if engine in ("auto", "chrome") else None
     if engine == "chrome" and not chrome_bin:
         raise RuntimeError("Requested engine='chrome' but no Chrome/Chromium binary was found on PATH.")
     if chrome_bin and engine in ("auto", "chrome"):
-        html_str = build_report_html(payload, lang=lang)
         _render_via_chrome(html_str, out_path, chrome_bin)
         return "chrome"
     _render_via_matplotlib(payload, out_path)

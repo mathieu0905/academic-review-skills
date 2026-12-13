@@ -1126,6 +1126,12 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
                 pos["tier_index"] = 3
                 pos["stage2_capped"] = True
             json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            # Re-render PDF and standalone HTML so Stage 2 DP standing & full forensic details appear in both
+            try:
+                from p_accept.pdf_report import render_report_pdf
+                render_report_pdf(payload, out_path.with_suffix(".pdf"), lang=args.lang or state.get("lang", "en"))
+            except Exception as _re:
+                print(f"[warn] Stage 2 PDF/HTML re-render failed: {_re}")
         md_path = out_path.with_suffix(".md")
         if md_path.exists():
             s2_lines = [
