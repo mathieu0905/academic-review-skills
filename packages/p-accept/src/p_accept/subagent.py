@@ -855,12 +855,35 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
         oral_rank = run_comparative_ranking(
             c_dos, r_dos, evaluator, n_permutations=state["permutations"], seed=state["seed"] + 1000, checkpoint=ckpt, prompt_version=PROMPT_VER, workers=1, independent_dims=True
         )
-        accepted_score_pct = float(oral_rank.mean_percentile_overall) * 100.0
+        from p_accept.cli import _select_pairwise_anchors
+
+        oral_ref_blind_map = {pid: blind_by_pid[pid] for pid in oral_pids}
+        oral_anchors = _select_pairwise_anchors(oral_rank.ref_ordered_keys, oral_ref_blind_map, n_anchors=3)
+        oral_pw = run_direct_pairwise_verification(
+            cand_pid,
+            blind_by_pid[cand_pid],
+            oral_anchors,
+            evaluator,
+            seed=state["seed"] + 1000,
+            checkpoint=ckpt,
+            bidirectional=True,
+            workers=1,
+        )
+        accepted_score_pct = float(oral_rank.dim_percentiles.get("overall", 0.0)) * 100.0
+        mean_rank_ov = float(oral_rank.dim_mean_ranks.get("overall", 0.0))
         stage2_summary = {
             "oral_refs_dir": state.get("oral_refs_dir"),
             "n_oral_peers": len(oral_pids),
             "accepted_score_pct": round(accepted_score_pct, 1),
-            "mean_rank_overall": round(float(oral_rank.mean_rank_overall), 2),
+            "mean_rank_overall": round(mean_rank_ov, 2),
+            "dim_mean_ranks": {k: round(float(v), 2) for k, v in oral_rank.dim_mean_ranks.items()},
+            "dim_percentiles": {k: round(float(v) * 100.0, 1) for k, v in oral_rank.dim_percentiles.items()},
+            "pl_margin": round(float(oral_rank.pl_margin), 3),
+            "rel_score_z": round(float(oral_rank.rel_score_z), 2),
+            "pairwise_win_rate": round(float(oral_pw.pw_win_rate) * 100.0, 1),
+            "pairwise_margin_mean": round(float(oral_pw.pw_margin_mean), 2),
+            "pairwise_swap_consistency": round(float(oral_pw.swap_consistency_rate) * 100.0, 1),
+            "pairwise_anchor_details": oral_pw.anchor_details,
             "passes_strong_accept_gate": accepted_score_pct > 50.0,
         }
 
@@ -911,9 +934,34 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
                 pos["tier_index"] = 3
                 pos["stage2_capped"] = True
             json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        md_path = out_path.with_suffix(".md")
+        if md_path.exists():
+            s2_lines = [
+                "",
+                "---",
+                "",
+                "## Stage 2: Top-Tier / Distinguished Paper (DP) Standing",
+                "",
+                f"- **Accepted Score (vs. {stage2_summary['n_oral_peers']} Disjoint Distinguished Papers):** **{stage2_summary['accepted_score_pct']:.1f}%** (Mean Overall Rank **#{stage2_summary['mean_rank_overall']:.2f} / {stage2_summary['n_oral_peers'] + 1}**, $\\Delta_{{PL}} = {stage2_summary['pl_margin']:+.3f}$, Z-score `{stage2_summary['rel_score_z']:+.2f}`)",
+                f"- **Strong Accept Gate (`Stage 2 > 50%`):** **{'PASS' if stage2_summary['passes_strong_accept_gate'] else 'CAPPED AT ACCEPT'}** *(does not alter Stage 1 $P(\\text{{Accept}})$)*",
+                f"- **Stage 2 Pairwise DP Duels (`#2 / #5 / #8`):** Win rate **{stage2_summary['pairwise_win_rate']:.1f}%**, mean margin **`{stage2_summary['pairwise_margin_mean']:+.2f}`**, swap-consistent `{stage2_summary['pairwise_swap_consistency']:.0f}%`",
+                "",
+                "| Dimension | Stage 2 DP Percentile | Mean Rank (of 11) |",
+                "| :--- | :---: | :---: |",
+            ]
+            for d_name, d_pct in stage2_summary["dim_percentiles"].items():
+                s2_lines.append(f"| **{d_name.replace('_', ' ').title()}** | **{d_pct:.1f}%** | {stage2_summary['dim_mean_ranks'][d_name]:.2f} |")
+            s2_lines.extend(["", "| DP Anchor Peer | Outcome | Margin | Verdict Summary |", "| :--- | :---: | :---: | :--- |"])
+            for ad in stage2_summary["pairwise_anchor_details"]:
+                out_lbl = "WIN" if ad.get("win_credit", 0.0) > 0.5 else ("TIE" if ad.get("win_credit", 0.0) == 0.5 else "LOSS")
+                s2_lines.append(
+                    f"| `{ad.get('ref_key', '')}` | **{out_lbl}** | `{ad.get('margin', 0.0):+.1f}` | {ad.get('verdict_reason', '')} |"
+                )
+            md_path.write_text(md_path.read_text(encoding="utf-8") + "\n".join(s2_lines) + "\n", encoding="utf-8")
         print(
             f"\n[Stage 2 Oral/DP Standing] Accepted Score: {stage2_summary['accepted_score_pct']:.1f}% "
             f"(Mean Rank #{stage2_summary['mean_rank_overall']:.2f}/{stage2_summary['n_oral_peers'] + 1}, "
+            f"DP Pairwise Win Rate: {stage2_summary['pairwise_win_rate']:.1f}% / Margin {stage2_summary['pairwise_margin_mean']:+.2f}, "
             f"Strong Accept Gate >50%: {'PASS' if stage2_summary['passes_strong_accept_gate'] else 'CAPPED AT ACCEPT'})"
         )
     return rc
