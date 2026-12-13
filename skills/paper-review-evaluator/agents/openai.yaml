@@ -1,0 +1,4 @@
+interface:
+  display_name: "Paper Review Evaluator"
+  short_description: "Blind joint ranking, then factual calibration"
+  default_prompt: "Use $paper-review-evaluator to jointly rank these papers under blinded identities and outcomes, freeze the result, then reveal facts for evidence-based calibration."

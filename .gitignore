@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Skill working artifacts & caches
+analysis/
+cache/
+eval_runs/
+outputs/
+*.pdf
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
