@@ -39,11 +39,16 @@ AI agents executing this skill **MUST** follow the Standard Protocol verbatim. T
 
 ## Prerequisites
 
-Ensure the `p-accept` Python package is installed in the workspace (or run from the repository root):
+Ensure the `p-accept` Python CLI package is installed (editable install is required so `configs/` and `data/presets/` resolve properly):
 
 ```bash
-uv pip install -e .
+# From the academic-review-skills repo root:
+./install.sh
+# Or directly:
+uv tool install --force --editable ./packages/p-accept
 ```
+
+*(If `p-accept` is not found on `PATH`, also check `~/.local/bin/p-accept` and ensure `export PATH="$HOME/.local/bin:$PATH"` is configured.)*
 
 Pick one strict-offline evaluator backend (all run with zero tools and no web search):
 - **`subagent:<model>` (Recommended in AI Agent Harnesses — Zero API Keys Needed!)** — Spawn strictly isolated, blind, read-only offline subagents via your agent runtime (`invoke_subagent` / `Agent` tool) using `p-accept subagent init → prepare-stage-b → prepare-stage-c → prepare-stage-oral (if Accept/Strong Accept) → finalize`. Python handles all protocol guards, blinding, shuffling, Plackett-Luce MLE, Bayesian calibration, Stage-2 Strong Accept gating, and PDF/HTML rendering; subagents only read neutral blind prompt/montage files and return JSON.
