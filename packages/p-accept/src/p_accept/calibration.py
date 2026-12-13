@@ -109,10 +109,35 @@ POSITIONING_TIERS: tuple[dict[str, Any], ...] = (
     },
 )
 
-# Empirically measured per-year recency drift when comparing Year T drafts against Year T-1 peers
-# (newer drafts use newer LLM backbones/baselines, inflating raw peer standing by ~+0.45 logit/yr;
-# conversely, older papers evaluated against newer peers are penalized and receive positive compensation).
-DEFAULT_FORWARD_YEAR_RECENCY_OFFSET: float = -0.45
+# Empirically calibrated, domain-aware sublinear recency-drift adjustment when comparing
+# Year T drafts against Year T-g peers. Because Stage A/B/C prompts already enforce
+# era-neutrality guards, residual recency drift is modest and saturates sublinearly via
+# log2(1 + |gap|), with smaller coefficients for slower-churn systems/arch/SE/security venues.
+DEFAULT_FORWARD_YEAR_RECENCY_OFFSET: float = -0.20
+DOMAIN_RECENCY_BASE_OFFSET: dict[str, float] = {
+    "machine_learning": -0.25,
+    "nlp": -0.25,
+    "computer_vision": -0.25,
+    "systems": -0.15,
+    "computer_architecture": -0.15,
+    "software_engineering": -0.15,
+    "security": -0.15,
+    "systems_databases": -0.15,
+    "eda_hardware": -0.15,
+    "hci": -0.15,
+}
+DOMAIN_RECENCY_CAP: dict[str, float] = {
+    "machine_learning": 0.50,
+    "nlp": 0.50,
+    "computer_vision": 0.50,
+    "systems": 0.30,
+    "computer_architecture": 0.30,
+    "software_engineering": 0.30,
+    "security": 0.30,
+    "systems_databases": 0.30,
+    "eda_hardware": 0.30,
+    "hci": 0.30,
+}
 
 
 def compute_year_gap_recency_offset(
@@ -120,26 +145,55 @@ def compute_year_gap_recency_offset(
     target_year: int | None,
     mean_peer_year: float | None = None,
     ref_year: int | None = None,
-    per_year_offset: float = DEFAULT_FORWARD_YEAR_RECENCY_OFFSET,
+    venue: str | None = None,
+    domain: str | None = None,
+    per_year_offset: float | None = None,
 ) -> tuple[float, float | None]:
-    """Compute signed recency-drift logit offset from actual candidate-vs-peer year gap.
+    """Compute signed, sublinear, domain-aware recency-drift logit offset from year gap.
 
     Returns ``(logit_offset, year_gap)`` where ``year_gap = target_year - effective_peer_year``:
-      - ``year_gap > 0`` (newer draft vs. older peers): negative offset (prevents old-peer inflation).
+      - ``year_gap > 0`` (newer draft vs. older peers): modest saturating negative offset.
       - ``year_gap == 0`` (same-year cohort): ``0.0``.
-      - ``year_gap < 0`` (older paper backtested vs. newer peers): positive compensation (prevents
-        unfairly penalizing older papers for using earlier-generation models/baselines).
+      - ``year_gap < 0`` (older paper backtested vs. newer peers): positive compensation.
     """
+    dom = (domain or "").strip().lower()
+    if not dom and venue:
+        v_up = venue.strip().upper()
+        try:
+            venues_cfg = load_venues()
+            for k, v in venues_cfg.items():
+                if k.upper() == v_up:
+                    dom = str(v.get("domain") or "").strip().lower()
+                    break
+        except Exception:
+            pass
+        if not dom:
+            if any(x in v_up for x in ("ATC", "OSDI", "SOSP", "EUROSYS", "NSDI", "SOCC", "FAST")):
+                dom = "systems"
+            elif any(x in v_up for x in ("CCS", "SECURITY", "NDSS", "S&P", "OAKLAND")):
+                dom = "security"
+            elif any(x in v_up for x in ("ICSE", "FSE", "ASE", "ISSTA", "TOSEM", "TSE")):
+                dom = "software_engineering"
+            elif any(x in v_up for x in ("ICLR", "NEURIPS", "ICML", "ACL", "EMNLP", "CVPR", "ICCV", "ECCV", "AAAI", "COLM")):
+                dom = "machine_learning"
+    base_off = float(per_year_offset) if per_year_offset is not None else DOMAIN_RECENCY_BASE_OFFSET.get(dom, DEFAULT_FORWARD_YEAR_RECENCY_OFFSET)
+    cap = DOMAIN_RECENCY_CAP.get(dom, 0.40) if per_year_offset is None else abs(float(per_year_offset)) * 2.0
+
     if target_year is None:
-        return per_year_offset, None
+        return round(base_off, 4), None
     eff_peer_year: float | None = mean_peer_year
     if eff_peer_year is None and ref_year is not None:
         eff_peer_year = float(ref_year)
     if eff_peer_year is None:
-        return per_year_offset, 1.0
+        return round(base_off, 4), 1.0
     gap = float(target_year) - float(eff_peer_year)
-    clamped_gap = float(np.clip(gap, -2.5, 3.0))
-    return round(clamped_gap * float(per_year_offset), 4), round(gap, 2)
+    if abs(gap) < 1e-6:
+        return 0.0, 0.0
+    sign = 1.0 if gap > 0 else -1.0
+    sublinear_factor = float(np.log1p(min(abs(gap), 3.0)) / np.log(2.0))
+    raw_offset = sign * sublinear_factor * base_off
+    clamped = float(np.clip(raw_offset, -cap, cap))
+    return round(clamped, 4), round(gap, 2)
 
 
 def classify_positioning(

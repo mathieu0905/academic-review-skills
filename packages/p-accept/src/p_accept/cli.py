@@ -613,6 +613,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             target_year=args.year,
             mean_peer_year=pool_audit.mean_peer_year if pool_audit is not None else None,
             ref_year=getattr(args, "ref_year", None),
+            venue=args.venue,
         )
 
     pw_weights_path = Path(args.pairwise_weights) if getattr(args, "pairwise_weights", None) else DEFAULT_WEIGHTS_PW_JSON
