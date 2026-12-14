@@ -7,7 +7,7 @@ PKG_DIR="${REPO_ROOT}/packages/p-accept"
 
 echo "==> Symlinking skills into ${SKILLS_DIR}"
 mkdir -p "${SKILLS_DIR}"
-for skill in p-accept paper-review-evaluator sequential-reader-audit; do
+for skill in p-accept paper-review-evaluator sequential-reader-audit paper-framework-figure interactive-paper-revision; do
   ln -sfn "${REPO_ROOT}/skills/${skill}" "${SKILLS_DIR}/${skill}"
   echo "  linked ${SKILLS_DIR}/${skill} -> ${REPO_ROOT}/skills/${skill}"
 done

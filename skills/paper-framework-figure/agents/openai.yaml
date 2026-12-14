@@ -1,0 +1,4 @@
+interface:
+  display_name: "Paper Framework Figure"
+  short_description: "论文框架图与动机图设计、可编辑 PPT 重绘及论文版面验证"
+  default_prompt: "用 $paper-framework-figure 找适合论文故事的原图参考，先用 ImageGen 出视觉稿给我看，选定后再重绘成可编辑矢量图。"
