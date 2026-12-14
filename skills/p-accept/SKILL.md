@@ -94,7 +94,7 @@ Ask the user for:
 3. **Option C — Guided Agent Gathering (proceedings sites / DBLP / OpenReview):**
    Gather 10 accepted papers from the target venue's previous year into `./refs_<VENUE>_<PRIOR_YEAR>/*.pdf` **before** entering the offline evaluation step.
 
-> **Important:** Download/collect **BOTH** the Stage-1 regular reference pool **AND** the Stage-2 Top-Tier/DP/Oral pool in Step 1 **before** Step 2 begins (never wait until after Stage 1 to discover Stage-2 peers are missing, and always prefer the **latest available year**, e.g. prior/current year). Never access the internet during Step 2.
+> **Important (Parallel Stage-1 + Stage-2 Preparation):** Download/collect **BOTH** the Stage-1 regular reference pool **AND** the Stage-2 Top-Tier/DP/Oral pool upfront in Step 1 **and prepare Stage-2 inputs in parallel while Stage 1 is running** (e.g., if Stage-2 peers are not yet in `~/.cache/p-accept/eval_cache.jsonl`, pre-audit/cache their Stage-A dossiers in parallel with Stage-1 Stages B/C, never waiting serially until Stage 1 finishes to start gathering or preparing Stage-2 peers; always prefer the **latest available year**, e.g. prior/current year). Never access the internet during Step 2.
 >
 > **Stage-2 Top-Tier / Distinguished Paper (DP) Pool — Mandatory by Default:**
 > Stage 2 (`prepare-stage-oral`) is **REQUIRED by default** whenever Stage 1 reaches `Accept` or `Strong Accept` (do **not** skip it silently; `--no-oral` requires explicit user approval):
