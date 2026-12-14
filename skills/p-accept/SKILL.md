@@ -50,12 +50,13 @@ uv tool install --force --editable ./packages/p-accept
 
 *(If `p-accept` is not found on `PATH`, also check `~/.local/bin/p-accept` and ensure `export PATH="$HOME/.local/bin:$PATH"` is configured.)*
 
-Pick one strict-offline evaluator backend (all run with zero tools and no web search):
-- **`subagent:<model>` (Recommended in AI Agent Harnesses — Zero API Keys Needed!)** — Spawn strictly isolated, blind, read-only offline subagents via your agent runtime (`invoke_subagent` / `Agent` tool) using `p-accept subagent init → prepare-stage-b → prepare-stage-c → prepare-stage-oral (if Accept/Strong Accept) → finalize`. Python handles all protocol guards, blinding, shuffling, Plackett-Luce MLE, Bayesian calibration, Stage-2 Strong Accept gating, and PDF/HTML rendering; subagents only read neutral blind prompt/montage files and return JSON.
+Pick the strict-offline evaluator backend (all run with zero tools and no web search):
+- **`subagent:<model>` (MANDATORY DEFAULT in AI Agent Harnesses — Do NOT Launch External CLIs!)** — Whenever running inside an AI agent harness (Antigravity, Claude Code, Codex, etc.), **ALWAYS use Mode 2A (`p-accept subagent`)** and spawn strictly isolated, blind, read-only offline subagents via your native agent runtime (`invoke_subagent` / `Agent` tool) using `p-accept subagent init → prepare-stage-b → prepare-stage-c → prepare-stage-oral (if Accept/Strong Accept) → finalize`. **NEVER** invoke external CLIs (`codex`, `claude`, or `p-accept evaluate --model codex:...`) on your own unless the user explicitly asks for a direct CLI backend. Python handles all protocol guards, blinding, shuffling, Plackett-Luce MLE, Bayesian calibration, Stage-2 Strong Accept gating, and PDF/HTML rendering; subagents only read neutral blind prompt/montage files and return JSON.
 - **Recommended frontier evaluator models:** **GPT 6.3 Astra**, **GPT 6.2 Sol**, **Gemini 4 Neon**, **Gemini 4 Carbon**, **Opus 5.5**, and **Fable 5.2**.
-- `codex:<model>` — Codex CLI with your ChatGPT login (e.g., `codex:gpt-6.3-astra` or `codex:gpt-6.2-sol`; optional 2-model ensemble via `--ensemble-model`; runs in an empty read-only temp dir with `web_search="disabled"`)
-- `openai:<model>`, `gemini:<model>`, `claude:<model>`, `deepseek:<model>` — set `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY`
-- `ollama:<model>` — local model
+- **Direct CLI backends (ONLY when running standalone outside an agent harness OR explicitly requested by the user):**
+  - `codex:<model>` — Codex CLI with your ChatGPT login (e.g., `codex:gpt-6.3-astra` or `codex:gpt-6.2-sol`; optional 2-model ensemble via `--ensemble-model`; runs in an empty read-only temp dir with `web_search="disabled"`)
+  - `openai:<model>`, `gemini:<model>`, `claude:<model>`, `deepseek:<model>` — set `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY`
+  - `ollama:<model>` — local model
 
 The shipped v2.5/v3.0 calibrators (`references/calibration_weights.json` fitted on $N=400$ unbiased ICLR 2023 full-body papers + `references/calibration_weights_v25_pairwise_sol.json` tier-debiased standalone pairwise calibrator) were fitted on GPT-6.2-Sol features and transfer zero-shot across models and venues.
 
@@ -114,16 +115,16 @@ Ask the user for:
 
 ### Step 2 — Run Strict Blind Preprocessing & Offline Standard-Protocol Evaluation
 
-Choose **Mode 2A (Spawn-Subagent Mode — recommended when running inside an AI agent without external API keys)** or **Mode 2B (Direct CLI Evaluator)**.
+**Default Rule:** Inside any AI agent harness, **ALWAYS execute Mode 2A (Spawn-Subagent Mode)** by default. Only use **Mode 2B (Direct CLI Evaluator)** when running standalone in a terminal or when the user explicitly requests an external CLI backend (`codex:...`, `openai:...`, etc.).
 
-#### Mode 2A — Spawn-Subagent Execution (`p-accept subagent`, Zero API Keys)
+#### Mode 2A — Spawn-Subagent Execution (`p-accept subagent`, Mandatory Default in Agent Harnesses)
 
 In this mode, the parent agent acts as the **Orchestrator** and spawns **strictly isolated, blind, read-only offline subagents** for Stage 1 (Stages A, B, C) and—when Stage 1 reaches `Accept` or `Strong Accept`—Stage 2 Best-Paper/Oral standing (Stages Oral A, B, C), while `p-accept` enforces every Standard Protocol guard, blinding invariant, and deterministic Stage D calibration:
 
 **Subagent Isolation Rules (MANDATORY):**
 - Spawn a **read-only, no-network subagent** (in Antigravity: `TypeName="research"`, which runs in a read-only sandbox with no network access; in Claude Code / Codex: an isolated subagent with web search and shell tools disabled).
 - Give each subagent **ONLY** its `prompt_file` path and `image_paths` (if non-empty) from that stage's `manifest.json`. **NEVER** mention the candidate paper's title/filename, target venue, or any path inside `<work_dir>/sealed/`.
-- Spawn all uncached tasks within a stage **in parallel** (skipping any task where `"cached": true`).
+- Spawn uncached tasks within a stage **in parallel waves of ~6** (skipping any task where `"cached": true`) to maximize throughput without triggering burst rate limits (HTTP 429).
 - When a subagent returns its JSON object, save it to the task's `expected_output_path` (or pass it to `p-accept subagent submit --work-dir <WORK_DIR> --stage <stage> --task-id <id> --json '<json>'`).
 
 **Staged Flow:**
