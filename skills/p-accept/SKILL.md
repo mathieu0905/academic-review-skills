@@ -122,7 +122,9 @@ Ask the user for:
 In this mode, the parent agent acts as the **Orchestrator** and spawns **strictly isolated, blind, read-only offline subagents** for Stage 1 (Stages A, B, C) and—when Stage 1 reaches `Accept` or `Strong Accept`—Stage 2 Best-Paper/Oral standing (Stages Oral A, B, C), while `p-accept` enforces every Standard Protocol guard, blinding invariant, and deterministic Stage D calibration:
 
 **Subagent Isolation Rules (MANDATORY):**
-- Spawn a **read-only, no-network subagent** (in Antigravity: `TypeName="research"`, which runs in a read-only sandbox with no network access; in Claude Code / Codex: an isolated subagent with web search and shell tools disabled).
+- Spawn a **read-only, offline subagent** using your runtime's native subagent tool:
+  - In **Antigravity**: use `TypeName="research"` (hard read-only sandbox with no network access).
+  - In **Codex CLI / Claude Code / other harnesses without per-tool disable switches**: **still use native subagents** (e.g., `explorer` / read-only subagent role) and prepend an explicit instruction in every subagent prompt: `"STRICT BLIND MODE: Do NOT run shell commands, do NOT use web search or network access, and do NOT read any file outside the exact prompt_file and image_paths given below (never touch sealed/)."` **Do NOT block, abort, or ask to switch to an external CLI** just because the runtime lacks per-tool toggle switches.
 - Give each subagent **ONLY** its `prompt_file` path and `image_paths` (if non-empty) from that stage's `manifest.json`. **NEVER** mention the candidate paper's title/filename, target venue, or any path inside `<work_dir>/sealed/`.
 - Spawn uncached tasks within a stage **in parallel waves of ~6** (skipping any task where `"cached": true`) to maximize throughput without triggering burst rate limits (HTTP 429).
 - When a subagent returns its JSON object, save it to the task's `expected_output_path` (or pass it to `p-accept subagent submit --work-dir <WORK_DIR> --stage <stage> --task-id <id> --json '<json>'`).
