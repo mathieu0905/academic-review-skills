@@ -504,10 +504,36 @@ def load_local_pdf_dir(
         rng = random.Random(seed)
         chosen_pdfs = rng.sample(all_pdfs, limit)
 
-    return [
-        blind_pdf_file(p, paper_id=p.stem, venue=venue, year=year, label="reference")
-        for p in chosen_pdfs
-    ]
+    prov_map: dict[str, dict[str, Any]] = {}
+    prov_file = d / "peer_provenance.json"
+    if prov_file.exists():
+        try:
+            pdata = json.loads(prov_file.read_text(encoding="utf-8"))
+            entries = pdata if isinstance(pdata, list) else (pdata.get("peers") or pdata.get("records") or [])
+            if isinstance(entries, dict):
+                for k, v in entries.items():
+                    if isinstance(v, dict):
+                        prov_map[Path(k).name.casefold()] = v
+            elif isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict):
+                        fn = item.get("filename") or item.get("file") or item.get("path") or ""
+                        if fn:
+                            prov_map[Path(str(fn)).name.casefold()] = item
+        except Exception:
+            pass
+
+    papers: list[RawPaper] = []
+    for p in chosen_pdfs:
+        rp = blind_pdf_file(p, paper_id=p.stem, venue=venue, year=year, label="reference")
+        rec = prov_map.get(p.name.casefold())
+        if rec:
+            if rec.get("tier") and not rp.metadata.get("tier"):
+                rp.metadata["tier"] = str(rec["tier"])
+            if rec.get("provenance") and not rp.metadata.get("provenance"):
+                rp.metadata["provenance"] = str(rec["provenance"])
+        papers.append(rp)
+    return papers
 
 
 def _download_verified_pdf(url: str, dest: Path, timeout: int = 30) -> bool:
