@@ -107,9 +107,9 @@ Ask the user for:
 > 1. **Fetch once, serially, into shared venue pools before fanning out**:
 >    - Stage 1: fetch/reuse a single venue catalog once, then assemble per-paper topic-matched `refs_<paper>/` folders (reusing already-downloaded PDFs when papers share overlapping peers, and pulling distinct topic-specific PDFs only for the delta; prefer **arXiv PDFs** when an official proceedings mirror is slow and an exact arXiv version is available with verified page count & venue provenance).
 >    - Stage 2 (Oral/Award): pre-fetch **one shared pool** (`./refs_<VENUE>_oral_shared/` with `>= 10` valid PDFs + `peer_provenance.json`, topping up with topic-matched peers if papers span distinct subtopics), then pass `--oral-refs-dir ./refs_<VENUE>_oral_shared` **without `--fetch-oral`** to every parallel paper run.
-2. **Reuse Stage A Dossiers Across Runs (Zero Blinding Risk):**
+2. **Automatic Cross-Run Stage A Dossier Cache (Default ON, Zero Blinding Risk):**
    - Stage A (`stage_a` and `stage_oral_a`) extracts an independent single-paper forensic dossier that depends **only** on `(paper_sha256, max_chars, vision_pages, model)` — never on the candidate's identity or other cohort peers.
-   - When multiple candidate papers share overlapping Stage-1 reference PDFs or a shared Stage-2 Oral/Award pool, **do not re-run Stage A on identical reference PDFs** (and reuse the candidate's own Stage-1 dossier in Stage 2): run Stage A once per unique reference PDF into a shared dossier cache, then copy/submit matching cached dossiers before running per-paper Stage B (joint ranking) and Stage C (bidirectional pairwise duels), which must always run independently per candidate.
+   - `p-accept subagent` automatically reads from and writes to **`~/.cache/p-accept/global_dossier_cache.jsonl`** (disable with `--no-global-cache`). Whenever you re-evaluate a revised draft against the same reference pool (or evaluate multiple papers sharing a venue pool), all unchanged reference peers auto-hit the global cache (`1/11` pending in Stage A instead of `11/11`) with **zero accuracy or blinding loss** — Stage B (joint ranking) and Stage C (bidirectional pairwise duels) still run fresh on the revised candidate.
 
 ---
 
@@ -167,6 +167,19 @@ In this mode, the parent agent acts as the **Orchestrator** and spawns **strictl
    p-accept subagent finalize --work-dir ./p_accept_work --lang en   # or --lang zh
    ```
    *(Check progress anytime with `p-accept subagent status --work-dir ./p_accept_work`.)*
+
+**Fast Post-Revision Re-Check Mode (`--recheck`, ~10 Subagents / ~2–3 min):**
+- When re-evaluating a freshly revised draft mid-iteration (after a full baseline run has already populated `~/.cache/p-accept/global_dossier_cache.jsonl`), pass **`--recheck`** to `p-accept subagent init` (add `--with-oral` if you also want Stage 2 Oral/DP):
+  ```bash
+  p-accept subagent init --recheck \
+    --candidate /path/to/revised_paper.pdf \
+    --refs-dir ./refs_<VENUE>_<PRIOR_YEAR> \
+    --venue <VENUE> --year <YEAR> \
+    --model subagent:default --lang zh \
+    --work-dir ./p_accept_work_recheck --out ./p_accept_recheck.pdf
+  ```
+- `--recheck` keeps **`K >= 10`, `M = 3`, Vision ON, and Stage C bidirectional pairwise duels ON**, while reusing cached peer dossiers from `~/.cache/p-accept/global_dossier_cache.jsonl` (**1** Stage A subagent for the revised draft), switching Stage B to `--joint-dims` (**3** joint 6-dim ranking subagents instead of 18), and skipping Stage 2 Oral/DP by default (**6** Stage C duels) → **10 subagents total (~2–3 min)**.
+- Reserve full Standard Protocol (without `--recheck`: independent 6-dim Stage B + Stage 2 Oral/DP) for initial baseline runs and final pre-submission sign-off. Only enable `--recheck` when the user asks for a fast post-revision check or explicitly approves it.
 
 ---
 

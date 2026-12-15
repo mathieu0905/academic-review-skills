@@ -48,6 +48,8 @@ from p_accept.ranking import (
     RANKING_FORK_OVERALL_SUFFIX,
     RANKING_FORK_PREFIX_TEMPLATE,
     RANKING_FORK_SYSTEM_PROMPT,
+    RANKING_V3_SYSTEM_PROMPT,
+    RANKING_V3_USER_TEMPLATE,
     _head_tail_excerpt,
     run_comparative_ranking,
     run_direct_pairwise_verification,
@@ -78,6 +80,10 @@ def _checkpoint_path(work_dir: Path, custom: str | None = None) -> Path:
     return work_dir / "checkpoint.jsonl"
 
 
+def _global_dossier_cache_path() -> Path:
+    return Path.home() / ".cache" / "p-accept" / "global_dossier_cache.jsonl"
+
+
 def _write_stage_a_manifest(
     *,
     work_dir: Path,
@@ -89,8 +95,10 @@ def _write_stage_a_manifest(
     max_chars: int,
     use_vision: bool,
     ckpt: CheckpointStore,
+    use_global_cache: bool = True,
 ) -> dict[str, Any]:
     provider, model = _parse_model_spec(model_spec)
+    global_ckpt = CheckpointStore(_global_dossier_cache_path()) if use_global_cache else None
     eff_max_chars, eff_max_montages = compute_equalized_cohort_budget(
         refs, max_body_chars=max_chars, max_montages=3
     )
@@ -138,6 +146,15 @@ def _write_stage_a_manifest(
             text_sha,
         )
         is_cached = ckpt.get(cache_key) is not None
+        if not is_cached and global_ckpt is not None:
+            g_hit = global_ckpt.get(cache_key)
+            if g_hit is not None and isinstance(g_hit.get("dossier"), dict):
+                copied = dict(g_hit)
+                copied["paper_key"] = raw_p.paper_id
+                copied.pop("cache_key", None)
+                copied.pop("saved_at", None)
+                ckpt.put(cache_key, copied)
+                is_cached = True
 
         vision_note = (
             " AND the attached blind-masked interior page images (figures, plots, architecture diagrams, and tables)"
@@ -198,8 +215,11 @@ def _ingest_stage_a_and_prepare_b(
     permutations: int,
     seed: int,
     ckpt: CheckpointStore,
+    joint_dims: bool = False,
+    use_global_cache: bool = True,
 ) -> dict[str, Any]:
     provider, model = _parse_model_spec(model_spec)
+    global_ckpt = CheckpointStore(_global_dossier_cache_path()) if use_global_cache else None
     dossiers_by_pid: dict[str, TechnicalDossier] = {}
 
     missing: list[str] = []
@@ -210,10 +230,22 @@ def _ingest_stage_a_and_prepare_b(
         if exp_out.exists():
             raw_obj = extract_json_object(exp_out.read_text(encoding="utf-8"))
             td = TechnicalDossier(paper_key=pid, model=model_spec, dossier=raw_obj)
-            ckpt.put(ck, td.to_dict())
+            td_dict = td.to_dict()
+            ckpt.put(ck, td_dict)
+            if global_ckpt is not None:
+                global_ckpt.put(ck, td_dict)
             dossiers_by_pid[pid] = td
         else:
             cached = ckpt.get(ck)
+            if cached is None and global_ckpt is not None:
+                g_hit = global_ckpt.get(ck)
+                if g_hit is not None and isinstance(g_hit.get("dossier"), dict):
+                    copied = dict(g_hit)
+                    copied["paper_key"] = pid
+                    copied.pop("cache_key", None)
+                    copied.pop("saved_at", None)
+                    ckpt.put(ck, copied)
+                    cached = copied
             if cached is not None and isinstance(cached.get("dossier"), dict):
                 dossiers_by_pid[pid] = TechnicalDossier(
                     paper_key=pid,
@@ -263,39 +295,32 @@ def _ingest_stage_a_and_prepare_b(
             dossiers_block=dossiers_block,
         )
 
-        for dim in DIMENSIONS_V2:
+        if joint_dims:
             ck = CheckpointStore.make_key(
-                "rank_dim_fork_v1",
+                "rank_perm_v2",
                 PROMPT_VER,
-                dim,
                 provider,
                 model,
                 block_sha,
                 perm_idx,
             )
             is_cached = ckpt.get(ck) is not None
-            if dim == "overall":
-                suffix = RANKING_FORK_OVERALL_SUFFIX.format(
-                    n_papers=n_items, rubric=DIM_RUBRICS["overall"]
-                )
-            else:
-                suffix = RANKING_FORK_DIM_SUFFIX.format(
-                    n_papers=n_items,
-                    dim=dim,
-                    dim_upper=dim.upper(),
-                    rubric=DIM_RUBRICS.get(dim, dim),
-                )
-            task_id = f"perm{perm_idx}_{dim}"
+            user_prompt = RANKING_V3_USER_TEMPLATE.format(
+                n_papers=n_items,
+                id_list_str=", ".join(anon_ids),
+                dossiers_block=dossiers_block,
+            )
+            task_id = f"perm{perm_idx}_joint"
             prompt_file = stage_b_dir / f"{task_id}_prompt.txt"
             prompt_file.write_text(
-                f"SYSTEM INSTRUCTIONS:\n{RANKING_FORK_SYSTEM_PROMPT}\n\nUSER TASK:\n{shared_prefix}{suffix}",
+                f"SYSTEM INSTRUCTIONS:\n{RANKING_V3_SYSTEM_PROMPT}\n\nUSER TASK:\n{user_prompt}",
                 encoding="utf-8",
             )
             exp_out = out_dir / f"{task_id}.json"
             tasks_b.append(
                 {
                     "task_id": task_id,
-                    "dim": dim,
+                    "dim": "joint",
                     "perm_idx": perm_idx,
                     "anon_ids": anon_ids,
                     "prompt_file": str(prompt_file.resolve()),
@@ -308,10 +333,61 @@ def _ingest_stage_a_and_prepare_b(
                 "cache_key": ck,
                 "candidate_key": cand_pid,
                 "perm_idx": perm_idx,
-                "dim": dim,
+                "dim": "joint",
+                "joint": True,
                 "candidate_anon_id": idx_to_anon[0],
                 "expected_output_path": str(exp_out.resolve()),
             }
+        else:
+            for dim in DIMENSIONS_V2:
+                ck = CheckpointStore.make_key(
+                    "rank_dim_fork_v1",
+                    PROMPT_VER,
+                    dim,
+                    provider,
+                    model,
+                    block_sha,
+                    perm_idx,
+                )
+                is_cached = ckpt.get(ck) is not None
+                if dim == "overall":
+                    suffix = RANKING_FORK_OVERALL_SUFFIX.format(
+                        n_papers=n_items, rubric=DIM_RUBRICS["overall"]
+                    )
+                else:
+                    suffix = RANKING_FORK_DIM_SUFFIX.format(
+                        n_papers=n_items,
+                        dim=dim,
+                        dim_upper=dim.upper(),
+                        rubric=DIM_RUBRICS.get(dim, dim),
+                    )
+                task_id = f"perm{perm_idx}_{dim}"
+                prompt_file = stage_b_dir / f"{task_id}_prompt.txt"
+                prompt_file.write_text(
+                    f"SYSTEM INSTRUCTIONS:\n{RANKING_FORK_SYSTEM_PROMPT}\n\nUSER TASK:\n{shared_prefix}{suffix}",
+                    encoding="utf-8",
+                )
+                exp_out = out_dir / f"{task_id}.json"
+                tasks_b.append(
+                    {
+                        "task_id": task_id,
+                        "dim": dim,
+                        "perm_idx": perm_idx,
+                        "anon_ids": anon_ids,
+                        "prompt_file": str(prompt_file.resolve()),
+                        "image_paths": [],
+                        "expected_output_path": str(exp_out.resolve()),
+                        "cached": is_cached,
+                    }
+                )
+                sealed_b[task_id] = {
+                    "cache_key": ck,
+                    "candidate_key": cand_pid,
+                    "perm_idx": perm_idx,
+                    "dim": dim,
+                    "candidate_anon_id": idx_to_anon[0],
+                    "expected_output_path": str(exp_out.resolve()),
+                }
 
     manifest = {
         "stage": stage_b_name,
@@ -338,6 +414,7 @@ def _ingest_stage_b_and_prepare_c(
     permutations: int,
     seed: int,
     ckpt: CheckpointStore,
+    joint_dims: bool = False,
 ) -> dict[str, Any]:
     from p_accept.cli import _select_pairwise_anchors
 
@@ -348,20 +425,19 @@ def _ingest_stage_b_and_prepare_c(
         exp_out = Path(info["expected_output_path"])
         if exp_out.exists():
             parsed = extract_json_object(exp_out.read_text(encoding="utf-8"))
-            ckpt.put(
-                ck,
-                {
-                    "candidate_key": info["candidate_key"],
-                    "perm_idx": info["perm_idx"],
-                    "dim": info["dim"],
-                    "candidate_anon_id": info["candidate_anon_id"],
-                    "model": model_spec,
-                    "parsed": parsed,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "latency_s": 0.0,
-                },
-            )
+            payload: dict[str, Any] = {
+                "candidate_key": info["candidate_key"],
+                "perm_idx": info["perm_idx"],
+                "candidate_anon_id": info["candidate_anon_id"],
+                "model": model_spec,
+                "parsed": parsed,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "latency_s": 0.0,
+            }
+            if not info.get("joint") and info.get("dim") != "joint":
+                payload["dim"] = info["dim"]
+            ckpt.put(ck, payload)
         elif ckpt.get(ck) is None:
             missing.append(task_id)
 
@@ -392,7 +468,7 @@ def _ingest_stage_b_and_prepare_c(
         checkpoint=ckpt,
         prompt_version=PROMPT_VER,
         workers=1,
-        independent_dims=True,
+        independent_dims=not joint_dims,
     )
 
     ref_blind_map = {pid: blind_by_pid[pid] for pid in ref_pids}
@@ -495,14 +571,21 @@ def _ingest_stage_c(
 def cmd_subagent_init(args: argparse.Namespace) -> int:
     from p_accept.cli import _load_candidate
 
+    recheck = bool(getattr(args, "recheck", False))
+    joint_dims = bool(getattr(args, "joint_dims", False)) or recheck
+    no_oral = bool(getattr(args, "no_oral", False)) or (recheck and not bool(getattr(args, "with_oral", False)))
+    use_global_cache = not bool(getattr(args, "no_global_cache", False))
+
     override_reason = (getattr(args, "allow_nonstandard_protocol", None) or "").strip()
+    if recheck and not override_reason:
+        override_reason = "fast_recheck_mode (joint 6-dim Stage B, Stage 1 only)"
     eval_ns = argparse.Namespace(
         k=args.k,
         permutations=args.permutations,
         ref_selection=args.ref_selection,
         pipeline="v2",
         no_vision=args.no_vision,
-        joint_dims=False,
+        joint_dims=joint_dims,
         no_pairwise=False,
         no_swap_pairwise=False,
         no_noise_scaling=False,
@@ -591,6 +674,7 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
         max_chars=max_chars,
         use_vision=not args.no_vision,
         ckpt=ckpt,
+        use_global_cache=use_global_cache,
     )
 
     sealed_dir = work_dir / "sealed"
@@ -599,7 +683,10 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
         "candidate_path": str(cand_path),
         "refs_dir": str(refs_dir),
         "oral_refs_dir": str(Path(args.oral_refs_dir).resolve()) if getattr(args, "oral_refs_dir", None) else None,
-        "no_oral": bool(getattr(args, "no_oral", False)),
+        "no_oral": no_oral,
+        "joint_dims": joint_dims,
+        "recheck": recheck,
+        "use_global_cache": use_global_cache,
         "venue": args.venue,
         "year": args.year,
         "ref_year": args.ref_year,
@@ -621,10 +708,12 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
     }
     (sealed_dir / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
     manifest = json.loads((work_dir / "stage_a" / "manifest.json").read_text(encoding="utf-8"))
+    cached_n = manifest["total_tasks"] - manifest["pending_tasks"]
+    mode_tag = " [FAST RE-CHECK MODE: joint-dims + Stage 1]" if recheck else (" [JOINT-DIMS]" if joint_dims else "")
     print(
-        f"Initialized P-Accept subagent run in {work_dir}\n"
+        f"Initialized P-Accept subagent run in {work_dir}{mode_tag}\n"
         f"  Stage A manifest: {work_dir / 'stage_a' / 'manifest.json'} "
-        f"({manifest['pending_tasks']}/{manifest['total_tasks']} pending)"
+        f"({manifest['pending_tasks']}/{manifest['total_tasks']} pending, {cached_n} cached)"
     )
     if not state["no_oral"] and not state["oral_refs_dir"]:
         # Check upfront whether bundled presets can auto-fetch Stage 2 award/oral peers
@@ -682,6 +771,8 @@ def cmd_subagent_prepare_b(args: argparse.Namespace) -> int:
         permutations=state["permutations"],
         seed=state["seed"],
         ckpt=ckpt,
+        joint_dims=bool(state.get("joint_dims", False)),
+        use_global_cache=bool(state.get("use_global_cache", True)),
     )
     state["stage_b"] = sealed_b
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -711,6 +802,7 @@ def cmd_subagent_prepare_c(args: argparse.Namespace) -> int:
         permutations=state["permutations"],
         seed=state["seed"],
         ckpt=ckpt,
+        joint_dims=bool(state.get("joint_dims", False)),
     )
     state["stage_c"] = sealed_c
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -753,7 +845,15 @@ def _check_stage1_triggers_oral(state: dict[str, Any], ckpt: CheckpointStore) ->
         c_dos = extract_dossier(cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(cand_pid))
         r_dos = [extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(pid)) for pid in ref_pids]
         ranking = run_comparative_ranking(
-            c_dos, r_dos, evaluator, n_permutations=state["permutations"], seed=state["seed"], checkpoint=ckpt, prompt_version=PROMPT_VER, workers=1, independent_dims=True
+            c_dos,
+            r_dos,
+            evaluator,
+            n_permutations=state["permutations"],
+            seed=state["seed"],
+            checkpoint=ckpt,
+            prompt_version=PROMPT_VER,
+            workers=1,
+            independent_dims=not bool(state.get("joint_dims", False)),
         )
         ref_blind_map = {pid: blind_by_pid[pid] for pid in ref_pids}
         anchors = _select_pairwise_anchors(ranking.ref_ordered_keys, ref_blind_map, n_anchors=3)
@@ -937,6 +1037,7 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
         max_chars=state["max_chars"],
         use_vision=not state["no_vision"],
         ckpt=ckpt,
+        use_global_cache=bool(state.get("use_global_cache", True)),
     )
     state["oral_refs_dir"] = str(oral_refs_dir)
     state["oral_ref_paper_ids"] = [r.paper_id for r in oral_refs]
@@ -967,6 +1068,8 @@ def cmd_subagent_prepare_oral_b(args: argparse.Namespace) -> int:
         permutations=state["permutations"],
         seed=state["seed"] + 1000,
         ckpt=ckpt,
+        joint_dims=bool(state.get("joint_dims", False)),
+        use_global_cache=bool(state.get("use_global_cache", True)),
     )
     state["stage_oral_b"] = sealed_ob
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -996,6 +1099,7 @@ def cmd_subagent_prepare_oral_c(args: argparse.Namespace) -> int:
         permutations=state["permutations"],
         seed=state["seed"] + 1000,
         ckpt=ckpt,
+        joint_dims=bool(state.get("joint_dims", False)),
     )
     state["stage_oral_c"] = sealed_oc
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -1045,7 +1149,15 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
         c_dos = extract_dossier(cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(cand_pid))
         r_dos = [extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(pid)) for pid in oral_pids]
         oral_rank = run_comparative_ranking(
-            c_dos, r_dos, evaluator, n_permutations=state["permutations"], seed=state["seed"] + 1000, checkpoint=ckpt, prompt_version=PROMPT_VER, workers=1, independent_dims=True
+            c_dos,
+            r_dos,
+            evaluator,
+            n_permutations=state["permutations"],
+            seed=state["seed"] + 1000,
+            checkpoint=ckpt,
+            prompt_version=PROMPT_VER,
+            workers=1,
+            independent_dims=not bool(state.get("joint_dims", False)),
         )
         from p_accept.cli import _select_pairwise_anchors
 
@@ -1095,7 +1207,7 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
         ensemble_model=None,
         pipeline="v2",
         no_vision=state.get("no_vision", False),
-        joint_dims=False,
+        joint_dims=bool(state.get("joint_dims", False)),
         no_pairwise=False,
         no_swap_pairwise=False,
         pairwise_alpha=0.35,
@@ -1207,6 +1319,26 @@ def register_subagent_parser(subparsers: Any) -> None:
     p_init.add_argument("--seed", type=int, default=42)
     p_init.add_argument("--max-chars", type=int, default=None)
     p_init.add_argument("--no-vision", action="store_true")
+    p_init.add_argument(
+        "--joint-dims",
+        action="store_true",
+        help="Joint 6-dimension Stage B ranking per permutation (3 subagents instead of 18)",
+    )
+    p_init.add_argument(
+        "--recheck",
+        action="store_true",
+        help="Fast post-revision re-check mode: enables --joint-dims + Stage 1 only (unless --with-oral) while keeping K>=10, M>=3, vision ON, and Stage C pairwise ON",
+    )
+    p_init.add_argument(
+        "--with-oral",
+        action="store_true",
+        help="Keep Stage 2 Oral/DP enabled even when --recheck is set",
+    )
+    p_init.add_argument(
+        "--no-global-cache",
+        action="store_true",
+        help="Disable cross-run global Stage A dossier cache (~/.cache/p-accept/global_dossier_cache.jsonl)",
+    )
     p_init.add_argument("--ref-selection", choices=["topic_matched", "random"], default="topic_matched")
     p_init.add_argument("--checkpoint", default=None)
     p_init.add_argument("--allow-nonstandard-protocol", default=None)
