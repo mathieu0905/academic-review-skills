@@ -261,6 +261,8 @@ class ComparativeRankResult:
     ref_ordered_keys: list[str] = field(default_factory=list)
     champion_delta: float = 0.0
     veto_delta: float = 0.0
+    ref_mean_quality: float = 0.30
+    ref_quality_scores: list[float] = field(default_factory=list)
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_latency_s: float = 0.0
@@ -682,6 +684,9 @@ def run_comparative_ranking(
     ref_vetos = [r.veto_score() for r in references]
     veto_delta = float(cand_veto - np.mean(ref_vetos)) if ref_vetos else 0.0
 
+    ref_quality_scores = [round(0.5 * (c + v), 4) for c, v in zip(ref_champs, ref_vetos)]
+    ref_mean_quality = float(np.mean(ref_quality_scores)) if ref_quality_scores else 0.30
+
     # Aggregate relative scores
     rel_cand = float(np.mean(cand_rel_scores))
     flat_refs = [s for sub in ref_rel_scores_all for s in sub]
@@ -710,6 +715,8 @@ def run_comparative_ranking(
         ref_ordered_keys=ref_ordered_keys,
         champion_delta=champion_delta,
         veto_delta=veto_delta,
+        ref_mean_quality=round(ref_mean_quality, 4),
+        ref_quality_scores=ref_quality_scores,
         total_prompt_tokens=total_pt,
         total_completion_tokens=total_ct,
         total_latency_s=round(total_lat, 3),

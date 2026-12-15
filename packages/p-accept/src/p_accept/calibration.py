@@ -140,6 +140,74 @@ DOMAIN_RECENCY_CAP: dict[str, float] = {
 }
 
 
+# Strength-of-Schedule (SoS) peer-pool difficulty calibration:
+# Compensates when a Stage 1 reference pool is systematically harder (e.g., overloaded with
+# Oral/Best-Paper outliers) or softer than a representative accepted-paper cohort.
+# Anchored on N=207 accepted peer Stage-A forensic dossiers (mu_q=0.30, pool SE~0.065) and
+# cohort-anchored Stage B relative scores (mu_rel=5.45, pool SD~0.55).
+SOS_BASE_QUALITY: float = 0.30
+SOS_POOL_QUALITY_SD: float = 0.065
+SOS_BASE_REL_SCORE: float = 5.45
+SOS_POOL_REL_SD: float = 0.55
+SOS_SLOPE_BETA: float = 0.48
+SOS_LOGIT_CAP: float = 0.85
+SOS_TIER_BONUS: dict[str, float] = {
+    "award": 0.25,
+    "best": 0.25,
+    "best_paper": 0.25,
+    "distinguished": 0.25,
+    "oral": 0.15,
+    "spotlight": 0.07,
+    "poster": 0.0,
+    "main": 0.0,
+    "findings": -0.08,
+    "workshop": -0.12,
+}
+
+
+def compute_pool_sos_offset(
+    *,
+    ref_mean_quality: float,
+    rel_score_ref_mean: float = 5.45,
+    peer_tiers: list[str] | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """Compute bounded Strength-of-Schedule (SoS) logit offset for reference-pool difficulty.
+
+    A balanced accepted-paper pool (mean blind quality ~0.30, relative score ~5.45) yields
+    ~0.00 offset (preserving standard OpenReview calibration). A harder-than-typical pool
+    (e.g., containing Oral/Best-Paper outliers) yields a positive compensation (+logit), while
+    a softer pool yields a negative correction (-logit), bounded to [-0.85, +0.85].
+    """
+    tier_bonuses: list[float] = []
+    if peer_tiers:
+        for t in peer_tiers:
+            tl = str(t or "").strip().lower()
+            b = 0.0
+            for k, val in SOS_TIER_BONUS.items():
+                if k in tl:
+                    b = val
+                    break
+            tier_bonuses.append(b)
+    mean_tier_bonus = float(np.mean(tier_bonuses)) if tier_bonuses else 0.0
+    eff_mean_q = float(np.clip(float(ref_mean_quality) + mean_tier_bonus, 0.0, 1.0))
+
+    z_q = float(np.clip((eff_mean_q - SOS_BASE_QUALITY) / SOS_POOL_QUALITY_SD, -2.0, 2.0))
+    z_rel = float(np.clip((float(rel_score_ref_mean) - SOS_BASE_REL_SCORE) / SOS_POOL_REL_SD, -1.5, 1.5))
+    sos_z = 0.75 * z_q + 0.25 * z_rel
+    sos_offset = float(np.clip(SOS_SLOPE_BETA * sos_z, -SOS_LOGIT_CAP, SOS_LOGIT_CAP))
+    label = "Hard" if sos_z >= 0.50 else ("Soft" if sos_z <= -0.50 else "Balanced")
+    info = {
+        "difficulty_label": label,
+        "ref_mean_quality": round(float(ref_mean_quality), 4),
+        "mean_tier_bonus": round(mean_tier_bonus, 4),
+        "effective_pool_quality": round(eff_mean_q, 4),
+        "rel_score_ref_mean": round(float(rel_score_ref_mean), 3),
+        "sos_z": round(sos_z, 3),
+        "sos_logit_offset": round(sos_offset, 4),
+    }
+    return round(sos_offset, 4), info
+
+
 def compute_year_gap_recency_offset(
     *,
     target_year: int | None,
@@ -743,14 +811,15 @@ class PriorAdjustedCalibrator:
         venue_noise_ratio: float | None = None,
         venue_n_reviewers: float | None = None,
         recency_logit_offset: float = 0.0,
+        sos_logit_offset: float = 0.0,
     ) -> np.ndarray:
-        """Predict calibrated P(Accept | x; pi_v, v_v, m_v) with prior-odds, noise, & recency adjustment."""
+        """Predict calibrated P(Accept | x; pi_v, v_v, m_v) with prior-odds, noise, recency, & SoS adjustment."""
         pi_v = self.train_prevalence if venue_accept_rate is None else float(venue_accept_rate)
         pi_v = float(np.clip(pi_v, 1e-4, 1.0 - 1e-4))
         llr = self.predict_log_likelihood_ratio(
             X, venue_noise_ratio=venue_noise_ratio, venue_n_reviewers=venue_n_reviewers
         )
-        return expit(float(logit(pi_v)) + llr + float(recency_logit_offset))
+        return expit(float(logit(pi_v)) + llr + float(recency_logit_offset) + float(sos_logit_offset))
 
     def predict_with_ci(
         self,
@@ -760,6 +829,7 @@ class PriorAdjustedCalibrator:
         venue_noise_ratio: float | None = None,
         venue_n_reviewers: float | None = None,
         recency_logit_offset: float = 0.0,
+        sos_logit_offset: float = 0.0,
         k_refs: int = 10,
         perm_std_overall: float = 0.0,
         alpha: float = 0.10,
@@ -775,6 +845,7 @@ class PriorAdjustedCalibrator:
                 venue_noise_ratio=venue_noise_ratio,
                 venue_n_reviewers=venue_n_reviewers,
                 recency_logit_offset=recency_logit_offset,
+                sos_logit_offset=sos_logit_offset,
             )[0]
         )
 
@@ -818,7 +889,7 @@ class PriorAdjustedCalibrator:
                 int_b = float(self.intercept)
 
             llr_mc = self._temperature_adjusted_llr(int_b + float(xs_mc @ w_b)) * gamma
-            p_mc = float(expit(logit_pi_v + llr_mc + float(recency_logit_offset)))
+            p_mc = float(expit(logit_pi_v + llr_mc + float(recency_logit_offset) + float(sos_logit_offset)))
             samples.append(p_mc)
 
         lo = float(np.quantile(samples, alpha / 2.0))
@@ -848,6 +919,7 @@ class PriorAdjustedCalibrator:
             "venue_accept_rate": pi_v,
             "venue_noise_gamma": gamma,
             "recency_logit_offset": float(recency_logit_offset),
+            "sos_logit_offset": float(sos_logit_offset),
             "positioning": classify_positioning(
                 p_orac,
                 pi_v,
@@ -880,13 +952,14 @@ def predict_fused_with_ci(
     venue_noise_ratio: float | None = None,
     venue_n_reviewers: float | None = None,
     recency_logit_offset: float = 0.0,
+    sos_logit_offset: float = 0.0,
     k_refs: int = 10,
     perm_std_overall: float = 0.0,
     alpha: float = 0.10,
     n_mc: int = 1000,
     seed: int = 42,
 ) -> dict[str, float]:
-    """Fuse listwise and direct-pairwise log-likelihood ratios with Arbuzov noise scaling and MC CI."""
+    """Fuse listwise and direct-pairwise log-likelihood ratios with Arbuzov noise scaling, SoS, and MC CI."""
     alpha_pw = float(np.clip(alpha_pw, 0.0, 1.0))
     pi_v = float(np.clip(venue_accept_rate, 1e-4, 1.0 - 1e-4))
     logit_pi_v = float(logit(pi_v))
@@ -905,10 +978,11 @@ def predict_fused_with_ci(
         )[0]
     )
     rec_off = float(recency_logit_offset)
-    llr_fused = (1.0 - alpha_pw) * llr_lw + alpha_pw * llr_pw + rec_off
+    sos_off = float(sos_logit_offset)
+    llr_fused = (1.0 - alpha_pw) * llr_lw + alpha_pw * llr_pw + rec_off + sos_off
     point = float(expit(logit_pi_v + llr_fused))
-    p_lw = float(expit(logit_pi_v + llr_lw + rec_off))
-    p_pw = float(expit(logit_pi_v + llr_pw + rec_off))
+    p_lw = float(expit(logit_pi_v + llr_lw + rec_off + sos_off))
+    p_pw = float(expit(logit_pi_v + llr_pw + rec_off + sos_off))
 
     gamma_lw = listwise_cal.venue_noise_gamma(venue_noise_ratio, venue_n_reviewers)
     gamma_pw = pairwise_cal.venue_noise_gamma(venue_noise_ratio, venue_n_reviewers)
@@ -965,7 +1039,7 @@ def predict_fused_with_ci(
 
         ll_mc = listwise_cal._temperature_adjusted_llr(bl + float(xsl @ wl)) * gamma_lw
         lp_mc = pairwise_cal._temperature_adjusted_llr(bp + float(xsp @ wp)) * gamma_pw
-        samples.append(float(expit(logit_pi_v + (1.0 - alpha_pw) * ll_mc + alpha_pw * lp_mc + rec_off)))
+        samples.append(float(expit(logit_pi_v + (1.0 - alpha_pw) * ll_mc + alpha_pw * lp_mc + rec_off + sos_off)))
 
     lo = float(np.quantile(samples, alpha / 2.0))
     hi = float(np.quantile(samples, 1.0 - alpha / 2.0))
@@ -1000,6 +1074,7 @@ def predict_fused_with_ci(
         "venue_accept_rate": pi_v,
         "venue_noise_gamma": gamma_lw,
         "recency_logit_offset": rec_off,
+        "sos_logit_offset": sos_off,
         "p_listwise": p_lw_orac,
         "p_pairwise": p_pw_orac,
         "p_listwise_single_shot": p_lw,

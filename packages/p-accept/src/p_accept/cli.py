@@ -29,6 +29,7 @@ from p_accept.calibration import (
     FEATURE_COLUMNS_V2,
     PriorAdjustedCalibrator,
     classify_positioning,
+    compute_pool_sos_offset,
     compute_year_gap_recency_offset,
     predict_fused_with_ci,
 )
@@ -616,6 +617,19 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             venue=args.venue,
         )
 
+    if getattr(args, "no_sos", False):
+        sos_offset = 0.0
+        sos_info = {"difficulty_label": "Disabled", "sos_logit_offset": 0.0}
+    else:
+        ref_mean_q = float(np.mean([r.ref_mean_quality for _, _, r in per_model_results]))
+        ref_rel_m = float(np.mean([r.rel_score_ref_mean for _, _, r in per_model_results]))
+        peer_tiers = [str((r.metadata or {}).get("tier") or "") for r in refs]
+        sos_offset, sos_info = compute_pool_sos_offset(
+            ref_mean_quality=ref_mean_q,
+            rel_score_ref_mean=ref_rel_m,
+            peer_tiers=peer_tiers,
+        )
+
     pw_weights_path = Path(args.pairwise_weights) if getattr(args, "pairwise_weights", None) else DEFAULT_WEIGHTS_PW_JSON
     if pairwise_res is not None and pw_weights_path.exists():
         cal_pw = PriorAdjustedCalibrator.load(pw_weights_path)
@@ -629,6 +643,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             venue_noise_ratio=noise_v,
             venue_n_reviewers=n_rev,
             recency_logit_offset=recency_offset,
+            sos_logit_offset=sos_offset,
             k_refs=len(refs),
             perm_std_overall=perm_std,
             seed=args.seed,
@@ -640,10 +655,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             venue_noise_ratio=noise_v,
             venue_n_reviewers=n_rev,
             recency_logit_offset=recency_offset,
+            sos_logit_offset=sos_offset,
             k_refs=len(refs),
             perm_std_overall=perm_std,
             seed=args.seed,
         )
+    cal_pred["pool_sos"] = sos_info
 
     # Apply Stage A forensic veto consistency guard to positioning tier
     eff_v = cal.train_noise_ratio if noise_v is None else float(noise_v)
@@ -911,6 +928,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--pairwise-alpha", type=float, default=0.35, help="Fusion weight on direct pairwise LLR (default: 0.35)")
     p_eval.add_argument("--pairwise-weights", default=None, help="Path to standalone pairwise calibrator JSON")
     p_eval.add_argument("--no-noise-scaling", action="store_true", help="Disable Arbuzov et al. (2026) venue committee-noise slope scaling")
+    p_eval.add_argument("--no-sos", action="store_true", help="Disable Strength-of-Schedule (SoS) reference-pool difficulty calibration")
     p_eval.add_argument("--recency-offset", type=float, default=None, help="Logit recency-drift correction vs prior-year peers (default: -0.25; 0.0 for same-year pools)")
     p_eval.add_argument("--weights", default=None, help="Path to listwise calibration_weights.json")
     p_eval.add_argument("--max-chars", type=int, default=None, help="Max body chars (default: 70000 for v2, 16000 for v1)")
