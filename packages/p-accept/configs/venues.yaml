@@ -145,6 +145,47 @@ venues:
     default_accept_rate: 0.190
     noise_ratio_v: 2.20
     n_reviewers: 4.5
+  MICCAI:
+    full_name: "International Conference on Medical Image Computing and Computer-Assisted Intervention"
+    domain: "medical_imaging"
+    open_review: false
+    default_accept_rate: 0.265
+    noise_ratio_v: 2.60  # Interim estimate aligned with 3-reviewer vision/HCI venues
+    n_reviewers: 3.0
+    by_year:
+      2024: {accept_rate: 0.308, note: "Official MICCAI 2024 Springer LNCS / Program Book (857/2781 reviewed submissions)"}
+      2025: {accept_rate: 0.298, note: "Official MICCAI 2025 Springer LNCS / Program Book (1027/3447 reviewed; 27.9% of 3677 submitted)"}
+      2026: {accept_rate: 0.265, note: "Official MICCAI 2026 Program Book p.4 (1167/4402 reviewed, ~27% official; 25.4% of 4601 submitted)"}
+  COLM:
+    # No full_name: an OpenAlex source search on "Conference on Language Modeling" returns an unrelated source.
+    domain: "machine_learning"
+    open_review: true
+    default_accept_rate: 0.320
+    by_year:
+      2025: {accept_rate: 0.320, note: "Official COLM 2025 opening remarks slide 8 (418 accepted / 1305 submissions)"}
+  ECCV:
+    # No full_name: an OpenAlex source search on the full name returns a 17-work source, the acronym returns none.
+    domain: "computer_vision"
+    open_review: false
+    default_accept_rate: 0.278
+    by_year:
+      2024: {accept_rate: 0.278, note: "Official ECCV 2024 opening slides p.22 (2387/8585 valid submissions; slide shows 27.9%)"}
+  EMNLP:
+    full_name: "Conference on Empirical Methods in Natural Language Processing"
+    domain: "nlp"
+    open_review: false
+    default_accept_rate: 0.190
+    by_year:
+      2024: {accept_rate: 0.208, note: "Official EMNLP 2024 front matter (1271/6105 after 70 early withdrawals and 220 desk rejects)"}
+      2025: {accept_rate: 0.269, note: "Official EMNLP 2025 front matter (1811/6726 after 778 early withdrawals and 670 desk rejects; 22.16% of 8174 committed)"}
+      2026: {accept_rate: 0.190, note: "Official EMNLP 2026 front matter (2704/14206 after 2033 withdrawals and 1422 desk rejects; 15.31% of 17661 committed)"}
+  ICCV:
+    full_name: "IEEE/CVF International Conference on Computer Vision"
+    domain: "computer_vision"
+    open_review: false
+    default_accept_rate: 0.240
+    by_year:
+      2025: {accept_rate: 0.240, note: "Official ICCV 2025 main program welcome message (2701/11239 valid submissions)"}
   ISSTA:
     full_name: "ACM SIGSOFT International Symposium on Software Testing and Analysis"
     domain: "software_engineering"

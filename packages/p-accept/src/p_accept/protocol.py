@@ -8,6 +8,7 @@ user permission via ``--allow-nonstandard-protocol "<reason>"``.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -55,7 +56,21 @@ _ACCEPTED_VENUE_EVIDENCE_RE = re.compile(
     r"\b(?:ICSE|ICSE-SEIP|FSE|ESEC/FSE|ASE|ISSTA|ICLR|NeurIPS|ICML|COLM|AAAI|CVPR|ICCV|ECCV|ACL|EMNLP|ISCA|ASPLOS|MICRO|HPCA|OSDI|SOSP|SIGMOD|VLDB|DAC|CHI|CCS|PLDI|OOPSLA|POPL|TOSEM|TSE)\s*['’\-]?\s*(?:20)?2[0-9]\b"
     r")"
 )
-_VERIFIED_PROVENANCE_TAGS = {"official pdf", "arxiv verified", "verified accepted", "preset verified"}
+_VERIFIED_PROVENANCE_TAGS = {"official_proceedings", "arxiv_venue_verified", "official pdf", "arxiv verified", "verified accepted", "preset verified"}
+PEER_SOURCE_LABELS = {
+    "official_proceedings": ("Official PDF", "官方录用版"),
+    "arxiv_venue_verified": ("arXiv Verified", "arXiv 录用核验版"),
+    "arxiv_preprint": ("arXiv Preprint", "arXiv 预印本"),
+    "local_pdf": ("Local PDF", "本地 PDF"),
+}
+
+
+def format_peer_provenance(counts: dict[str, int], *, lang: str = "en") -> str:
+    """Format source counts consistently across report renderers."""
+    return " · ".join(
+        f"{labels[lang == 'zh']} {counts[source]}"
+        for source, labels in PEER_SOURCE_LABELS.items() if counts.get(source)
+    )
 
 
 @dataclass
@@ -67,6 +82,10 @@ class ReferencePeerAudit:
     sha256_short: str
     source_path: str = ""
     pub_year: int | None = None
+    provenance: str = "local_pdf"
+    source_url: str | None = None
+    tier: str | None = None
+    award_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,6 +139,14 @@ def validate_protocol_args(args: Any) -> list[str]:
         deviations.append("--joint-dims enabled (independent KV-cached aspect forks disabled)")
     if bool(getattr(args, "no_noise_scaling", False)):
         deviations.append("--no-noise-scaling enabled (Arbuzov venue review-noise scaling disabled)")
+    from p_accept.sanity import validate_model_gate
+
+    explicit_models = [
+        str(m).strip()
+        for m in (getattr(args, "model", None), getattr(args, "ensemble_model", None))
+        if m and str(m).strip().lower() != "auto"
+    ]
+    deviations.extend(validate_model_gate(explicit_models))
     return deviations
 
 
@@ -163,25 +190,8 @@ def _load_provenance_map(refs: list[RawPaper]) -> dict[str, dict[str, Any]]:
         if parent in seen_dirs:
             continue
         seen_dirs.add(parent)
-        prov_file = parent / "peer_provenance.json"
-        if not prov_file.exists():
-            continue
-        try:
-            data = json.loads(prov_file.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        entries = data if isinstance(data, list) else (data.get("peers") or data.get("records") or [])
-        if isinstance(entries, dict):
-            for k, v in entries.items():
-                if isinstance(v, dict):
-                    prov_map[Path(k).name.casefold()] = v
-        elif isinstance(entries, list):
-            for item in entries:
-                if not isinstance(item, dict):
-                    continue
-                fname = item.get("filename") or item.get("file") or item.get("path") or ""
-                if fname:
-                    prov_map[Path(str(fname)).name.casefold()] = item
+        from p_accept.presets import read_peer_provenance
+        prov_map.update({k.casefold(): v for k, v in read_peer_provenance(parent).items()})
     return prov_map
 
 
@@ -221,7 +231,7 @@ def _is_unverified_preprint(paper: RawPaper, prov_map: dict[str, dict[str, Any]]
             rec_prov = str(rec.get("provenance") or rec.get("status") or "").strip().casefold()
             if rec_prov in _VERIFIED_PROVENANCE_TAGS or rec.get("verified_accepted") is True:
                 return False
-            if rec_prov in {"arxiv preprint", "unverified preprint", "preprint"}:
+            if rec_prov in {"arxiv_preprint", "arxiv preprint", "unverified preprint", "preprint"}:
                 return True
 
     # 2. Inspect preamble/header text (first ~3500 chars) for acceptance vs. preprint cues
@@ -248,6 +258,7 @@ def audit_reference_pool(
     min_pages: int = MIN_PEER_PAGES,
     min_mean_similarity: float = MIN_MEAN_TOPIC_SIMILARITY,
     reject_unverified_preprints: bool = True,
+    peer_provenance: dict[str, dict] | None = None,
 ) -> PoolAuditResult:
     """Audit reference peers for self-leakage, duplicates, page validity, accepted-venue provenance, and subfield relevance."""
     cand_hash = _paper_content_hash(candidate)
@@ -285,25 +296,42 @@ def audit_reference_pool(
 
     # Compute TF-IDF cosine similarity between candidate and every valid peer
     sims: list[float] = []
+    peer_sims = np.zeros((len(valid_refs), len(valid_refs)))
     if valid_refs:
         try:
             vec = TfidfVectorizer(max_features=5000, stop_words="english")
             mat = vec.fit_transform([cand_snip] + [_snippet(r) for r in valid_refs])
             sim_arr = (mat[0] @ mat[1:].T).toarray().ravel()
             sims = [float(x) for x in sim_arr]
+            peer_sims = (mat[1:] @ mat[1:].T).toarray()
         except Exception:
             sims = [0.0] * len(valid_refs)
 
-    # Guard against near-identical candidate text under a re-encoded PDF
+    # Guard against near-identical candidate or peer text under a re-encoded PDF.
+    # The first copy in input order is kept.
     filtered_refs: list[RawPaper] = []
+    kept_idx: list[int] = []
     peer_audits: list[ReferencePeerAudit] = []
-    for r, rh_short, n_pages, sim in zip(valid_refs, hashes_for_valid, pages_for_valid, sims):
+    for i, (r, rh_short, n_pages, sim) in enumerate(zip(valid_refs, hashes_for_valid, pages_for_valid, sims)):
         if sim >= 0.96:
             rejected_self.append(f"{r.paper_id} (text-sim={sim:.2f})")
             continue
+        dup_of = next((j for j in kept_idx if peer_sims[i, j] >= 0.96), None)
+        if dup_of is not None:
+            rejected_dups.append(f"{r.paper_id} (text-sim={peer_sims[i, dup_of]:.2f} to {valid_refs[dup_of].paper_id})")
+            continue
+        kept_idx.append(i)
         filtered_refs.append(r)
         clean_title = (r.title or r.paper_id).strip()
         pub_yr = _infer_peer_year(r, prov_map)
+        source = (peer_provenance or {}).get(Path(r.source_path).name, {}) if r.source_path else {}
+        # Catalog titles are often cleaner than embedded PDF metadata (used for reporting only).
+        clean_title = str(source.get("title") or r.title or r.paper_id).strip()
+        provenance = source.get("provenance")
+        raw_tier = source.get("tier") or r.metadata.get("tier")
+        tier_val = str(raw_tier).strip().lower() if isinstance(raw_tier, str) and raw_tier.strip() else None
+        raw_award = source.get("award_name") or r.metadata.get("award_name")
+        award_val = str(raw_award).strip() if isinstance(raw_award, str) and raw_award.strip() else None
         peer_audits.append(
             ReferencePeerAudit(
                 paper_id=r.paper_id,
@@ -313,11 +341,15 @@ def audit_reference_pool(
                 sha256_short=rh_short,
                 source_path=r.source_path,
                 pub_year=pub_yr,
+                provenance=provenance if isinstance(provenance, str) and provenance in PEER_SOURCE_LABELS else "local_pdf",
+                source_url=source["source_url"] if isinstance(source.get("source_url"), str) else None,
+                tier=tier_val,
+                award_name=award_val,
             )
         )
 
     final_sims = [p.topic_similarity for p in peer_audits]
-    mean_sim = float(np.mean(final_sims)) if final_sims else 0.0
+    mean_sim = float(np.mean(sorted(final_sims))) if final_sims else 0.0
     min_sim = float(np.min(final_sims)) if final_sims else 0.0
     peer_years = [p.pub_year for p in peer_audits if p.pub_year is not None]
     mean_peer_year = round(float(np.mean(peer_years)), 2) if peer_years else None
@@ -383,6 +415,9 @@ def build_protocol_receipt(
     noise_scaling: bool,
     blinding_audit_passed: bool,
     pool_audit: PoolAuditResult | None = None,
+    offline_isolation_mode: str = "hard_sandbox",
+    sanity_check: dict[str, Any] | None = None,
+    weak_model_override_reason: str | None = None,
 ) -> dict[str, Any]:
     """Build a tamper-visible Protocol Compliance Receipt embedded in JSON/MD/PDF reports."""
     all_devs = list(deviations)
@@ -392,11 +427,28 @@ def build_protocol_receipt(
         all_devs.append(
             f"Low same-field peer similarity (mean TF-IDF={pool_audit.mean_topic_similarity:.3f})"
         )
-    compliant = len(all_devs) == 0 and not override_reason
-    return {
+    if sanity_check is not None and sanity_check.get("status") == "fail":
+        all_devs.append(str(sanity_check.get("summary") or "Runtime peer-tier sanity check failed"))
+
+    proto_ov = (override_reason or "").strip() or None
+    weak_ov = (weak_model_override_reason or "").strip() or None
+    if proto_ov and weak_ov:
+        combined_ov: str | None = f"{proto_ov}; Weak-model override: {weak_ov}"
+    elif proto_ov:
+        combined_ov = proto_ov
+    elif weak_ov:
+        combined_ov = f"Weak-model override: {weak_ov}"
+    else:
+        combined_ov = None
+
+    compliant = len(all_devs) == 0 and combined_ov is None
+    peers = pool_audit.peer_audits if pool_audit else []
+    receipt: dict[str, Any] = {
         "compliant": compliant,
         "status_label": "STANDARD PROTOCOL VERIFIED" if compliant else "NON-STANDARD OVERRIDE",
-        "override_reason": (override_reason or "").strip() or None,
+        "override_reason": combined_ov,
+        "protocol_override_reason": proto_ov,
+        "weak_model_override_reason": weak_ov,
         "deviations": all_devs,
         "k_refs": int(k_refs),
         "permutations": int(permutations),
@@ -411,10 +463,16 @@ def build_protocol_receipt(
         "noise_scaling": bool(noise_scaling),
         "blinding_audit_passed": bool(blinding_audit_passed),
         "offline_isolated": True,
+        "offline_isolation_mode": offline_isolation_mode,
         "mean_topic_similarity": pool_audit.mean_topic_similarity if pool_audit else None,
         "min_topic_similarity": pool_audit.min_topic_similarity if pool_audit else None,
-        "references": [p.to_dict() for p in pool_audit.peer_audits] if pool_audit else [],
+        "references": [peer.to_dict() for peer in peers],
+        "provenance_counts": dict(Counter(peer.provenance for peer in peers)),
     }
+    if sanity_check is not None:
+        receipt["sanity_check"] = sanity_check
+        receipt["peer_alignment"] = sanity_check.get("alignment")
+    return receipt
 
 
 def format_protocol_block_error(

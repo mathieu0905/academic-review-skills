@@ -17,6 +17,7 @@ import numpy as np
 from p_accept.blind import _strip_terminal_sections
 from p_accept.dossier import TechnicalDossier
 from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.subagent import SubagentTasksPending
 
 DIMENSIONS: tuple[str, ...] = (
     "novelty",
@@ -50,8 +51,10 @@ DIM_RUBRICS: dict[str, str] = {
         "Penalize hidden overheads, broken assumptions, or hand-wavy designs."
     ),
     "experiments": (
-        "`experiments`: Full end-to-end empirical validation, SOTA baselines, ablations, workload realism/scale, "
-        "and whether figure/table evidence convincingly proves headline claims."
+        "`experiments`: Strength of validation appropriate to each paper's paradigm — for empirical/systems papers, "
+        "full end-to-end empirical validation, SOTA baselines, ablations, workload realism/scale, and figure/table evidence; "
+        "for pure-theory/mathematical papers, completeness and rigor of proofs, tightness/matching lower bounds, and "
+        "concrete constructions/examples (NEVER auto-rank a strong pure-theory paper last merely for lacking empirical plots)."
     ),
     "clarity": (
         "`clarity`: Exposition quality, organization, precision, and reproducibility. "
@@ -63,7 +66,7 @@ DIM_RUBRICS: dict[str, str] = {
     ),
     "overall": (
         "`overall`: Holistic PC acceptance & scientific impact priority — weighting genuine breakthrough novelty, "
-        "rigorous empirical proof, and absence of fatal veto flaws over surface polish."
+        "rigorous empirical or theoretical proof, and absence of central thesis-breaking flaws over surface polish."
     ),
 }
 
@@ -76,6 +79,7 @@ CRITICAL RULES:
 - ANTI-CLARITY-TAX RULE: Do NOT confuse neat presentation with true novelty, soundness, or overall impact.
 - ERA-NEUTRALITY RULE: Do NOT penalize a paper solely for using an older LLM/model generation (e.g., GPT-3.5/GPT-4) when its methodology and gains over contemporaneous baselines are strong.
 - STRICT VETO RULE: Top-tier conferences reject on a single fatal flaw (incremental novelty, missing key SOTA baselines, unproven core claims, or broken assumptions).
+- PROPORTIONAL VETO RULE: Weigh flaw severity proportionally against the magnitude of core contributions. Reserve bottom rankings for papers whose central thesis is invalidated, incremental, or broadly under-validated—do NOT let a single localized, fixable flaw or a budget-omitted middle/appendix section sink an otherwise breakthrough manuscript.
 - Produce a STRICT COMPLETE RANKING of ALL paper IDs from strongest (first) to weakest (last) with NO ties and NO omitted IDs.
 - Output ONLY a single valid JSON object matching the requested schema."""
 
@@ -119,7 +123,7 @@ CRITICAL RULES:
 - Judge ONLY from the provided anonymized technical dossiers. Do NOT guess authors, institutions, or venues.
 - All manuscripts in this cohort are anonymous peers; treat every paper identically.
 - ANTI-CLARITY-TAX RULE: Do NOT confuse neat presentation or a clean motivation plot with true research quality. Incremental, derivative papers are easy to write clearly—they MUST rank near the bottom on `novelty`, `veto_resistance`, and `overall`. Track `clarity` separately so ambitious, genuinely novel papers with dense exposition are NOT penalized on `overall`.
-- STRICT VETO RULE: Top-tier conferences reject on a single fatal flaw (incremental novelty, missing critical SOTA baselines, unproven core claims, or broken assumptions). A paper with a fatal/major novelty or empirical flaw MUST rank below solid, novel papers on `overall` and `veto_resistance`—never average away a veto flaw with good writing.
+- PROPORTIONAL VETO RULE: Weigh flaw severity proportionally against core contributions. A paper whose central thesis is broken, incremental, or broadly under-validated MUST rank below solid, novel papers on `overall` and `veto_resistance`—never average away a central veto flaw with good writing, but do NOT let a single localized/fixable flaw override an otherwise breakthrough contribution.
 - FULL SPREAD RULE: For `relative_scores` (1.0–10.0), anchor the cohort MEDIAN near 6.0, assign 2.0–4.5 to clear-reject / incremental / fatally flawed papers, 5.5–7.5 to solid accepts, and 8.5–9.8 to genuine standout / Best-Paper-caliber work. Use the FULL spread—do NOT cluster papers into 5.5–7.0.
 - For EVERY dimension, produce a STRICT COMPLETE RANKING of ALL paper IDs from strongest (first) to weakest (last) with NO ties and NO omitted IDs.
 - Output ONLY a single valid JSON object matching the exact schema requested."""
@@ -127,10 +131,10 @@ CRITICAL RULES:
 RANKING_V3_USER_TEMPLATE = """Compare the following {n_papers} anonymized full-paper forensic audits head-to-head across 6 dimensions:
 1. `novelty`: Conceptual breakthrough, non-trivial technical delta vs. prior art (penalize incremental repackaging sharply).
 2. `methodology`: Mathematical/algorithmic/architectural depth, soundness, feasibility, and rigor.
-3. `experiments`: Full end-to-end empirical validation, SOTA baselines, ablations, realism/scale, and figure/table proof of headline claims.
+3. `experiments`: Validation strength appropriate to each paper's paradigm — empirical baselines, ablations, scale, and figure/table proof for empirical papers, OR proof rigor, matching lower bounds, and constructions for pure-theory papers (never auto-penalize pure theory for lacking empirical plots).
 4. `clarity`: Exposition, organization, and precision (tracked separately—do NOT let this rescue low-novelty papers on `overall`).
-5. `veto_resistance`: Ranked from #1 = cleanest / fewest fatal flaws (no PC veto reason) to last = most severe fatal novelty/soundness/empirical veto flaws.
-6. `overall`: Holistic PC acceptance & impact priority—weighting breakthrough novelty, full empirical proof, and veto resistance over surface polish.
+5. `veto_resistance`: Ranked from #1 = cleanest / fewest central flaws (no thesis-breaking PC veto reason) to last = most severe central novelty/soundness/validation flaws.
+6. `overall`: Holistic PC acceptance & impact priority—weighting breakthrough novelty, rigorous empirical or theoretical proof, and veto resistance over surface polish.
 
 Valid paper IDs (EVERY list MUST contain ALL {n_papers} IDs exactly once, ordered from BEST to WORST):
 {id_list_str}
@@ -259,6 +263,8 @@ class ComparativeRankResult:
     per_perm_overall_pct: list[float] = field(default_factory=list)
     candidate_rationales: list[str] = field(default_factory=list)
     ref_ordered_keys: list[str] = field(default_factory=list)
+    ref_mean_ranks_overall: dict[str, float] = field(default_factory=dict)
+    ref_pl_thetas: dict[str, float] = field(default_factory=dict)
     champion_delta: float = 0.0
     veto_delta: float = 0.0
     ref_mean_quality: float = 0.30
@@ -284,7 +290,11 @@ class ComparativeRankResult:
         r_nov = self.dim_percentiles["novelty"]
         r_meth = self.dim_percentiles["methodology"]
         r_exp = self.dim_percentiles["experiments"]
-        r_min_core = min(r_nov, r_meth, r_exp)
+        # Damped weakest-link across core dimensions: prevents a single localized weak axis
+        # (e.g. empirical experiments on a pure-theory paper) from double-crushing a standout paper,
+        # while still strongly penalizing papers weak on 2+ core axes.
+        core_sorted = sorted((r_nov, r_meth, r_exp))
+        r_min_core = 0.5 * core_sorted[0] + 0.5 * core_sorted[1]
         r_veto = self.dim_percentiles.get("veto_resistance", r_min_core)
         return {
             "r_overall": self.dim_percentiles["overall"],
@@ -301,6 +311,69 @@ class ComparativeRankResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def aggregate_rank_results(results: list[ComparativeRankResult]) -> ComparativeRankResult:
+    """Aggregate Stage B ComparativeRankResult objects across an ensemble of evaluators."""
+    if not results:
+        raise ValueError("aggregate_rank_results requires at least one result")
+    if len(results) == 1:
+        return results[0]
+
+    dims = list(results[0].dim_percentiles.keys())
+    dim_pcts = {
+        d: float(np.mean([r.dim_percentiles[d] for r in results if d in r.dim_percentiles]))
+        for d in dims
+    }
+    dim_ranks = {
+        d: float(np.mean([r.dim_mean_ranks[d] for r in results if d in r.dim_mean_ranks]))
+        for d in dims
+    }
+    all_ref_keys = list(results[0].ref_mean_ranks_overall.keys()) or list(results[0].ref_ordered_keys)
+    ref_mean_ranks: dict[str, float] = {}
+    ref_pl_thetas: dict[str, float] = {}
+    for rk in all_ref_keys:
+        vals = [float(r.ref_mean_ranks_overall[rk]) for r in results if rk in r.ref_mean_ranks_overall]
+        if vals:
+            ref_mean_ranks[rk] = round(float(np.mean(vals)), 3)
+        t_vals = [float(r.ref_pl_thetas[rk]) for r in results if getattr(r, "ref_pl_thetas", None) and rk in r.ref_pl_thetas]
+        if t_vals:
+            ref_pl_thetas[rk] = round(float(np.mean(t_vals)), 6)
+    if ref_mean_ranks:
+        ref_ordered_keys = sorted(ref_mean_ranks.keys(), key=lambda k: ref_mean_ranks[k])
+    elif ref_pl_thetas:
+        ref_ordered_keys = sorted(ref_pl_thetas.keys(), key=lambda k: ref_pl_thetas[k], reverse=True)
+    else:
+        ref_ordered_keys = list(results[0].ref_ordered_keys)
+
+    return ComparativeRankResult(
+        candidate_key=results[0].candidate_key,
+        model=" + ".join(r.model for r in results),
+        k_refs=results[0].k_refs,
+        n_permutations=results[0].n_permutations,
+        dim_percentiles=dim_pcts,
+        dim_mean_ranks=dim_ranks,
+        pl_theta_candidate=float(np.mean([r.pl_theta_candidate for r in results])),
+        pl_margin=float(np.mean([r.pl_margin for r in results])),
+        rel_score_candidate=float(np.mean([r.rel_score_candidate for r in results])),
+        rel_score_ref_mean=float(np.mean([r.rel_score_ref_mean for r in results])),
+        rel_score_ref_std=float(np.mean([r.rel_score_ref_std for r in results])),
+        rel_score_z=float(np.mean([r.rel_score_z for r in results])),
+        perm_std_overall=float(np.mean([r.perm_std_overall for r in results])),
+        per_perm_overall_pct=[
+            float(np.mean([r.per_perm_overall_pct[i] for r in results if i < len(r.per_perm_overall_pct)]))
+            for i in range(max((len(r.per_perm_overall_pct) for r in results), default=0))
+        ],
+        candidate_rationales=list(results[0].candidate_rationales),
+        ref_ordered_keys=ref_ordered_keys,
+        ref_mean_ranks_overall=ref_mean_ranks,
+        ref_pl_thetas=ref_pl_thetas,
+        champion_delta=float(np.mean([r.champion_delta for r in results])),
+        veto_delta=float(np.mean([r.veto_delta for r in results])),
+        total_prompt_tokens=sum(r.total_prompt_tokens for r in results),
+        total_completion_tokens=sum(r.total_completion_tokens for r in results),
+        total_latency_s=round(sum(r.total_latency_s for r in results), 3),
+    )
 
 
 def fit_plackett_luce(
@@ -355,27 +428,79 @@ def fit_plackett_luce(
     return theta
 
 
+def _canonical_paper_id(item: Any, expected_set: set[str]) -> str:
+    """Map '[Paper_01]' / 'Paper 01' style IDs onto the anonymous ID they name."""
+    s = str(item).strip().strip("[]() ")
+    if s not in expected_set and s.replace(" ", "_") in expected_set:
+        s = s.replace(" ", "_")
+    return s
+
+
 def _sanitize_ranking_list(
     raw_list: Any,
     expected_ids: list[str],
+    *,
+    strict: bool = True,
 ) -> list[str]:
-    """Repair minor LLM ranking omissions/duplicates while preserving valid order."""
+    """Validate (and optionally repair minor issues in) a complete LLM ranking."""
     expected_set = set(expected_ids)
     seen: set[str] = set()
     cleaned: list[str] = []
     if isinstance(raw_list, list):
         for item in raw_list:
-            s = str(item).strip()
-            # Handle variants like "[Paper_01]" or "Paper 01"
-            s = s.strip("[]() ")
+            s = _canonical_paper_id(item, expected_set)
             if s in expected_set and s not in seen:
                 cleaned.append(s)
                 seen.add(s)
-    # Append any missing IDs at the end (rare fallback)
+    if strict and len(cleaned) != len(expected_ids):
+        raise ValueError(
+            f"Invalid or incomplete ranking: expected all {len(expected_ids)} unique paper IDs, "
+            f"got {len(cleaned)} valid ID(s)."
+        )
     for eid in expected_ids:
         if eid not in seen:
             cleaned.append(eid)
             seen.add(eid)
+    return cleaned
+
+
+def _validate_relative_scores(parsed: dict[str, Any], expected_ids: list[str]) -> None:
+    """Require a finite 1.0-10.0 relative score for every expected paper ID."""
+    raw = parsed.get("relative_scores")
+    if not isinstance(raw, dict):
+        raise ValueError("Stage B response is missing the 'relative_scores' object.")
+    expected_set = set(expected_ids)
+    scores = {_canonical_paper_id(k, expected_set): v for k, v in raw.items()}
+    for eid in expected_ids:
+        val = scores.get(eid)
+        try:
+            ok = not isinstance(val, bool) and 1.0 <= float(val) <= 10.0
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            raise ValueError(f"Invalid relative score for {eid}: expected a number in 1.0-10.0, got {val!r}.")
+
+
+def _validate_stage_b_fork_payload(parsed: Any, dim: str, expected_ids: list[str]) -> list[str]:
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Stage B '{dim}' fork response must be a JSON object.")
+    raw = parsed.get("ranking")
+    if raw is None and isinstance(parsed.get("rankings"), dict):
+        raw = parsed["rankings"].get(dim)
+    cleaned = _sanitize_ranking_list(raw, expected_ids, strict=True)
+    if dim == "overall":
+        _validate_relative_scores(parsed, expected_ids)
+    return cleaned
+
+
+def _validate_stage_b_joint_payload(
+    parsed: Any, active_dims: tuple[str, ...], expected_ids: list[str]
+) -> dict[str, list[str]]:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rankings"), dict):
+        raise ValueError("Stage B joint response must be a JSON object with a 'rankings' dictionary.")
+    rankings_obj = parsed["rankings"]
+    cleaned = {dim: _sanitize_ranking_list(rankings_obj.get(dim), expected_ids, strict=True) for dim in active_dims}
+    _validate_relative_scores(parsed, expected_ids)
     return cleaned
 
 
@@ -438,8 +563,7 @@ def run_comparative_ranking(
         cache_key = CheckpointStore.make_key(
             "rank_perm_v2",
             prompt_version,
-            evaluator.provider,
-            evaluator.model,
+            *CheckpointStore.evaluator_key_parts(evaluator),
             block_sha,
             perm_idx,
         )
@@ -466,19 +590,22 @@ def run_comparative_ranking(
                 "rank_dim_fork_v1",
                 prompt_version,
                 dim,
-                evaluator.provider,
-                evaluator.model,
+                *CheckpointStore.evaluator_key_parts(evaluator),
                 spec["block_sha"],
                 spec["perm_idx"],
             )
             cached = checkpoint.get(ck) if checkpoint is not None else None
             if cached is not None and isinstance(cached.get("parsed"), dict):
-                return (
-                    cached["parsed"],
-                    int(cached.get("prompt_tokens", 0)),
-                    int(cached.get("completion_tokens", 0)),
-                    float(cached.get("latency_s", 0.0)),
-                )
+                try:
+                    _validate_stage_b_fork_payload(cached["parsed"], dim, spec["anon_ids"])
+                    return (
+                        cached["parsed"],
+                        int(cached.get("prompt_tokens", 0)),
+                        int(cached.get("completion_tokens", 0)),
+                        float(cached.get("latency_s", 0.0)),
+                    )
+                except ValueError:
+                    pass
             if dim == "overall":
                 suffix = RANKING_FORK_OVERALL_SUFFIX.format(
                     n_papers=n_items,
@@ -494,13 +621,44 @@ def run_comparative_ranking(
                 )
                 max_tok = 400
             user_prompt = spec["shared_prefix"] + suffix
-            resp = evaluator.complete_json(
-                RANKING_FORK_SYSTEM_PROMPT,
-                user_prompt,
-                temperature=0.0,
-                max_tokens=max_tok,
-            )
-            parsed_res = resp.parsed or {}
+            if getattr(evaluator, "is_host_subagent", False):
+                evaluator.queue_task(
+                    cache_key=ck,
+                    stage="stage_b",
+                    result_field="parsed",
+                    system_prompt=RANKING_FORK_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    max_tokens=max_tok,
+                    record_template={
+                        "perm_idx": spec["perm_idx"],
+                        "dim": dim,
+                        "expected_ids": list(spec["anon_ids"]),
+                        "model": f"{evaluator.provider}:{evaluator.model}",
+                    },
+                )
+                return {}, 0, 0, 0.0
+            last_val_err: Exception | None = None
+            resp = None
+            parsed_res: dict[str, Any] = {}
+            for _attempt in range(2):
+                resp = evaluator.complete_json(
+                    RANKING_FORK_SYSTEM_PROMPT,
+                    user_prompt,
+                    temperature=0.0,
+                    max_tokens=max_tok,
+                )
+                parsed_res = resp.parsed or {}
+                try:
+                    _validate_stage_b_fork_payload(parsed_res, dim, spec["anon_ids"])
+                    last_val_err = None
+                    break
+                except ValueError as exc:
+                    last_val_err = exc
+            if last_val_err is not None:
+                raise ValueError(
+                    f"Stage B '{dim}' fork failed schema validation for permutation {spec['perm_idx']}: {last_val_err}"
+                ) from last_val_err
+            assert resp is not None
             if checkpoint is not None:
                 checkpoint.put(
                     ck,
@@ -523,17 +681,30 @@ def run_comparative_ranking(
         fanout_tasks = [(s, d) for s in perm_specs for d in other_dims]
 
         max_w = max(1, int(workers))
-        if max_w > 1 and len(warmup_tasks) > 1:
-            with ThreadPoolExecutor(max_workers=min(max_w, len(warmup_tasks))) as ex:
-                warmup_out = list(ex.map(_run_dim_fork, warmup_tasks))
-        else:
-            warmup_out = [_run_dim_fork(t) for t in warmup_tasks]
+        if getattr(evaluator, "supports_kv_cache", True):
+            if max_w > 1 and len(warmup_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_w, len(warmup_tasks))) as ex:
+                    warmup_out = list(ex.map(_run_dim_fork, warmup_tasks))
+            else:
+                warmup_out = [_run_dim_fork(t) for t in warmup_tasks]
 
-        if max_w > 1 and len(fanout_tasks) > 1:
-            with ThreadPoolExecutor(max_workers=min(max_w, len(fanout_tasks))) as ex:
-                fanout_out = list(ex.map(_run_dim_fork, fanout_tasks))
+            if max_w > 1 and len(fanout_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_w, len(fanout_tasks))) as ex:
+                    fanout_out = list(ex.map(_run_dim_fork, fanout_tasks))
+            else:
+                fanout_out = [_run_dim_fork(t) for t in fanout_tasks]
         else:
-            fanout_out = [_run_dim_fork(t) for t in fanout_tasks]
+            all_fork_tasks = warmup_tasks + fanout_tasks
+            if max_w > 1 and len(all_fork_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_w, len(all_fork_tasks))) as ex:
+                    all_out = list(ex.map(_run_dim_fork, all_fork_tasks))
+            else:
+                all_out = [_run_dim_fork(t) for t in all_fork_tasks]
+            warmup_out = all_out[: len(warmup_tasks)]
+            fanout_out = all_out[len(warmup_tasks) :]
+
+        if getattr(evaluator, "is_host_subagent", False) and evaluator.pending_tasks:
+            raise SubagentTasksPending("stage_b", evaluator.consume_pending_tasks())
 
         # Reassemble per-permutation unified parsed dicts matching joint schema
         fanout_map: dict[tuple[int, str], tuple[dict[str, Any], int, int, float]] = {}
@@ -562,24 +733,59 @@ def run_comparative_ranking(
             ck = spec["cache_key"]
             cached = checkpoint.get(ck) if checkpoint is not None else None
             if cached is not None and isinstance(cached.get("parsed"), dict):
-                return (
-                    cached["parsed"],
-                    int(cached.get("prompt_tokens", 0)),
-                    int(cached.get("completion_tokens", 0)),
-                    float(cached.get("latency_s", 0.0)),
-                )
+                try:
+                    _validate_stage_b_joint_payload(cached["parsed"], active_dims, spec["anon_ids"])
+                    return (
+                        cached["parsed"],
+                        int(cached.get("prompt_tokens", 0)),
+                        int(cached.get("completion_tokens", 0)),
+                        float(cached.get("latency_s", 0.0)),
+                    )
+                except ValueError:
+                    pass
             user_prompt = usr_template.format(
                 n_papers=n_items,
                 id_list_str=", ".join(spec["anon_ids"]),
                 dossiers_block=spec["dossiers_block"],
             )
-            resp = evaluator.complete_json(
-                sys_prompt,
-                user_prompt,
-                temperature=0.0,
-                max_tokens=2400 if prompt_version == "v3_full_veto" else 2048,
-            )
-            parsed_res = resp.parsed or {}
+            if getattr(evaluator, "is_host_subagent", False):
+                evaluator.queue_task(
+                    cache_key=ck,
+                    stage="stage_b",
+                    result_field="parsed",
+                    system_prompt=sys_prompt,
+                    user_prompt=user_prompt,
+                    max_tokens=2400 if prompt_version == "v3_full_veto" else 2048,
+                    record_template={
+                        "perm_idx": spec["perm_idx"],
+                        "expected_ids": list(spec["anon_ids"]),
+                        "active_dims": list(active_dims),
+                        "model": f"{evaluator.provider}:{evaluator.model}",
+                    },
+                )
+                return {}, 0, 0, 0.0
+            last_val_err: Exception | None = None
+            resp = None
+            parsed_res: dict[str, Any] = {}
+            for _attempt in range(2):
+                resp = evaluator.complete_json(
+                    sys_prompt,
+                    user_prompt,
+                    temperature=0.0,
+                    max_tokens=2400 if prompt_version == "v3_full_veto" else 2048,
+                )
+                parsed_res = resp.parsed or {}
+                try:
+                    _validate_stage_b_joint_payload(parsed_res, active_dims, spec["anon_ids"])
+                    last_val_err = None
+                    break
+                except ValueError as exc:
+                    last_val_err = exc
+            if last_val_err is not None:
+                raise ValueError(
+                    f"Stage B joint ranking failed schema validation for permutation {spec['perm_idx']}: {last_val_err}"
+                ) from last_val_err
+            assert resp is not None
             if checkpoint is not None:
                 checkpoint.put(
                     ck,
@@ -602,6 +808,8 @@ def run_comparative_ranking(
                 perm_outputs = list(ex.map(_run_one_perm, perm_specs))
         else:
             perm_outputs = [_run_one_perm(s) for s in perm_specs]
+        if getattr(evaluator, "is_host_subagent", False) and evaluator.pending_tasks:
+            raise SubagentTasksPending("stage_b", evaluator.consume_pending_tasks())
 
     # Store per-dimension rankings in internal item indices [0..n_items-1]
     dim_rankings_idx: dict[str, list[list[int]]] = {d: [] for d in active_dims}
@@ -624,7 +832,7 @@ def run_comparative_ranking(
 
         rankings_obj = parsed.get("rankings") or {}
         for dim in active_dims:
-            cleaned_aids = _sanitize_ranking_list(rankings_obj.get(dim), anon_ids)
+            cleaned_aids = _sanitize_ranking_list(rankings_obj.get(dim), anon_ids, strict=True)
             idx_rank = [anon_to_idx[a] for a in cleaned_aids]
             dim_rankings_idx[dim].append(idx_rank)
             if dim == "overall":
@@ -634,7 +842,8 @@ def run_comparative_ranking(
                 per_perm_overall_pct.append(pct)
 
         # Extract relative scores
-        rel_obj = parsed.get("relative_scores") or {}
+        id_set = set(anon_ids)
+        rel_obj = {_canonical_paper_id(k, id_set): v for k, v in (parsed.get("relative_scores") or {}).items()}
         cand_aid = idx_to_anon[0]
         try:
             c_score = float(rel_obj.get(cand_aid, 6.5))
@@ -651,7 +860,7 @@ def run_comparative_ranking(
                 r_scores.append(6.5)
         ref_rel_scores_all.append(r_scores)
 
-        rat_obj = parsed.get("brief_rationales") or {}
+        rat_obj = {_canonical_paper_id(k, id_set): v for k, v in (parsed.get("brief_rationales") or {}).items()}
         if cand_aid in rat_obj and isinstance(rat_obj[cand_aid], str):
             cand_rationales.append(rat_obj[cand_aid])
 
@@ -674,6 +883,16 @@ def run_comparative_ranking(
     pl_margin = float(theta[0] - np.mean(theta[1:])) if k_refs > 0 else 0.0
     ref_order_idx = sorted(range(1, n_items), key=lambda i: float(theta[i]), reverse=True)
     ref_ordered_keys = [references[i - 1].paper_key for i in ref_order_idx]
+    ref_mean_ranks_overall = {
+        references[i - 1].paper_key: round(
+            float(np.mean([rk.index(i) + 1 for rk in dim_rankings_idx["overall"]])), 3
+        )
+        for i in range(1, n_items)
+    }
+    ref_pl_thetas = {
+        references[i - 1].paper_key: round(float(theta[i]), 6)
+        for i in range(1, n_items)
+    }
 
     # Peer-anchored Stage A champion & veto deltas (model-bias invariant)
     cand_champ = candidate.champion_score()
@@ -713,6 +932,8 @@ def run_comparative_ranking(
         per_perm_overall_pct=per_perm_overall_pct,
         candidate_rationales=cand_rationales,
         ref_ordered_keys=ref_ordered_keys,
+        ref_mean_ranks_overall=ref_mean_ranks_overall,
+        ref_pl_thetas=ref_pl_thetas,
         champion_delta=champion_delta,
         veto_delta=veto_delta,
         ref_mean_quality=round(ref_mean_quality, 4),
@@ -738,7 +959,7 @@ def evaluate_naive_absolute(
         raise ValueError(f"condition must be 'blind' or 'owner', got {condition!r}")
 
     cache_key = CheckpointStore.make_key(
-        "naive_abs", prompt_version, condition, venue, evaluator.provider, evaluator.model, paper_key
+        "naive_abs", prompt_version, condition, venue, *CheckpointStore.evaluator_key_parts(evaluator), paper_key
     )
     if checkpoint is not None:
         cached = checkpoint.get(cache_key)
@@ -792,7 +1013,7 @@ CRITICAL RULES:
 - Judge ONLY from the provided anonymized full-text excerpts (which include both the Abstract/Intro/Method and the full Evaluation/Conclusion of each paper). Do NOT guess authors, institutions, or venues.
 - First play the ADVOCATE (Champion Defense) for BOTH papers: articulate the strongest affirmative reason a senior PC member would fight to accept each paper, including niche/theoretical/systems breakthroughs that might read densely.
 - Second play the SKEPTIC (Veto Audit) for BOTH papers: check first-principles math/bandwidth/resource consistency, baseline fairness, and whether novelty is genuine vs. incremental repackaging.
-- Third, decide which paper is MORE ACCEPT-WORTHY at an elite conference (NO ties!). Do NOT let neat presentation rescue an incremental or technically inconsistent paper; conversely, do NOT let minor missing experiments outweigh a genuine breakthrough unless the core claim is broken.
+- Third, decide which paper is MORE ACCEPT-WORTHY at an elite conference (NO ties!). Weigh overall scientific significance proportionally against flaws: do NOT let neat presentation rescue an incremental or fundamentally broken paper; conversely, do NOT let a single localized/fixable flaw, minor missing ablation, or budget-omitted middle/appendix section trigger a decisive loss (-2/-3) against a weaker/incremental paper unless the core thesis itself is completely invalidated with no salvageable contribution. Remember that pure-theory papers should be judged on theoretical breakthroughs and proof rigor rather than empirical plots.
 - Assign a signed dominance margin from -3 to +3 where:
     +3 = Paper_A decisively stronger (clear tier above)
     +2 = Paper_A clearly stronger
@@ -872,6 +1093,7 @@ def run_direct_pairwise_verification(
     prompt_version: str = "v5_pw_mainbody",
     bidirectional: bool = True,
     workers: int = 1,
+    strict: bool = False,
 ) -> DirectPairwiseResult:
     """Run parallel, position-debiased head-to-head Advocate+Skeptic duels against anchor peers.
 
@@ -898,8 +1120,7 @@ def run_direct_pairwise_verification(
             ck = CheckpointStore.make_key(
                 "direct_pw_v2",
                 prompt_version,
-                evaluator.provider,
-                evaluator.model,
+                *CheckpointStore.evaluator_key_parts(evaluator),
                 cand_sha,
                 ref_sha,
                 cand_is_a,
@@ -914,19 +1135,63 @@ def run_direct_pairwise_verification(
                 }
             )
 
+    def _validate_duel(parsed: dict[str, Any]) -> None:
+        if not strict:
+            return
+        winner = str(parsed.get("winner", "")).strip().upper()
+        margin = parsed.get("margin_A_minus_B")
+        if (
+            winner not in ("A", "B")
+            or isinstance(margin, bool)
+            or margin not in (-3, -2, -1, 1, 2, 3)
+            or (margin > 0) != (winner == "A")
+        ):
+            raise ValueError("Invalid winner or inconsistent pairwise margin.")
+
     def _run_one_duel(job: dict[str, Any]) -> tuple[dict[str, Any], float]:
         ck = job["cache_key"]
         cached = checkpoint.get(ck) if checkpoint is not None else None
         if cached is not None and isinstance(cached.get("parsed"), dict):
-            return cached["parsed"], float(cached.get("latency_s", 0.0))
+            try:
+                _validate_duel(cached["parsed"])
+                return cached["parsed"], float(cached.get("latency_s", 0.0))
+            except ValueError:
+                pass
         text_a, text_b = (cand_ex, job["ref_ex"]) if job["cand_is_a"] else (job["ref_ex"], cand_ex)
-        resp = evaluator.complete_json(
-            PAIRWISE_SYSTEM_PROMPT,
-            PAIRWISE_USER_TEMPLATE.format(text_a=text_a, text_b=text_b),
-            temperature=0.0,
-            max_tokens=1000,
-        )
-        parsed = resp.parsed or {}
+        pw_prompt = PAIRWISE_USER_TEMPLATE.format(text_a=text_a, text_b=text_b)
+        if getattr(evaluator, "is_host_subagent", False):
+            evaluator.queue_task(
+                cache_key=ck,
+                stage="stage_c",
+                result_field="parsed",
+                system_prompt=PAIRWISE_SYSTEM_PROMPT,
+                user_prompt=pw_prompt,
+                max_tokens=1000,
+                record_template={
+                    "model": f"{evaluator.provider}:{evaluator.model}",
+                },
+            )
+            return {}, 0.0
+        last_pw_err: Exception | None = None
+        resp = None
+        parsed: dict[str, Any] = {}
+        for _attempt in range(2):
+            resp = evaluator.complete_json(
+                PAIRWISE_SYSTEM_PROMPT,
+                pw_prompt,
+                temperature=0.0,
+                max_tokens=1000,
+            )
+            parsed = resp.parsed or {}
+            try:
+                _validate_duel(parsed)
+                last_pw_err = None
+                break
+            except ValueError as exc:
+                last_pw_err = exc
+        if last_pw_err is not None:
+            raise last_pw_err
+        assert resp is not None
         lat = resp.latency_s
         if checkpoint is not None:
             checkpoint.put(
@@ -948,6 +1213,8 @@ def run_direct_pairwise_verification(
             duel_outputs = list(ex.map(_run_one_duel, call_jobs))
     else:
         duel_outputs = [_run_one_duel(j) for j in call_jobs]
+    if getattr(evaluator, "is_host_subagent", False) and evaluator.pending_tasks:
+        raise SubagentTasksPending("stage_c", evaluator.consume_pending_tasks())
 
     def _parse_signed(parsed: dict[str, Any], cand_is_a: bool) -> tuple[bool, float]:
         winner_raw = str(parsed.get("winner", "")).strip().upper()
@@ -1045,4 +1312,76 @@ def run_direct_pairwise_verification(
         bidirectional=bidirectional,
         swap_consistency_rate=float(consistent_cnt / n_a),
         total_latency_s=round(total_lat, 3),
+    )
+
+
+def aggregate_pairwise_results(results: list[DirectPairwiseResult]) -> DirectPairwiseResult:
+    """Aggregate Stage C DirectPairwiseResult objects across an ensemble of evaluators."""
+    if not results:
+        raise ValueError("aggregate_pairwise_results requires at least one result")
+    if len(results) == 1:
+        return results[0]
+
+    anchor_keys = list(results[0].anchor_keys)
+    by_model_key: list[dict[str, dict[str, Any]]] = [
+        {str(d.get("ref_key")): d for d in r.anchor_details if d.get("ref_key")}
+        for r in results
+    ]
+
+    def _win_credit(d: dict[str, Any]) -> float:
+        out = d.get("outcome")
+        if out == "WIN" or (out is None and d.get("cand_won")):
+            return 1.0
+        if out == "TIE":
+            return 0.5
+        return 0.0
+
+    merged_details: list[dict[str, Any]] = []
+    for rk in anchor_keys:
+        ds = [m[rk] for m in by_model_key if rk in m]
+        if not ds:
+            continue
+        mean_margin = round(float(np.mean([float(d.get("cand_margin", 0.0)) for d in ds])), 3)
+        avg_credit = sum(_win_credit(d) for d in ds) / len(ds)
+        if avg_credit > 0.5:
+            outcome = "WIN"
+            cand_won = True
+        elif avg_credit < 0.5:
+            outcome = "LOSS"
+            cand_won = False
+        else:
+            outcome = "TIE"
+            cand_won = False
+
+        entry: dict[str, Any] = {
+            "ref_key": rk,
+            "bidirectional": all(bool(d.get("bidirectional", False)) for d in ds),
+            "cand_won": cand_won,
+            "outcome": outcome,
+            "position_consistent": all(bool(d.get("position_consistent", True)) for d in ds),
+            "cand_margin": mean_margin,
+            "advocate_cand": ds[0].get("advocate_cand", ""),
+            "skeptic_cand": ds[0].get("skeptic_cand", ""),
+            "verdict_reason": ds[0].get("verdict_reason", ""),
+        }
+        if all("margin_cand_first" in d and "margin_ref_first" in d for d in ds):
+            entry["margin_cand_first"] = round(
+                float(np.mean([float(d["margin_cand_first"]) for d in ds])), 2
+            )
+            entry["margin_ref_first"] = round(
+                float(np.mean([float(d["margin_ref_first"]) for d in ds])), 2
+            )
+        merged_details.append(entry)
+
+    return DirectPairwiseResult(
+        candidate_key=results[0].candidate_key,
+        model=" + ".join(r.model for r in results),
+        n_anchors=results[0].n_anchors,
+        pw_win_rate=float(np.mean([r.pw_win_rate for r in results])),
+        pw_margin_mean=float(np.mean([r.pw_margin_mean for r in results])),
+        anchor_keys=anchor_keys,
+        anchor_details=merged_details,
+        bidirectional=all(r.bidirectional for r in results),
+        swap_consistency_rate=float(np.mean([r.swap_consistency_rate for r in results])),
+        total_latency_s=round(sum(r.total_latency_s for r in results), 3),
     )

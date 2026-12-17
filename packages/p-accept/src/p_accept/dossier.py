@@ -37,7 +37,8 @@ CRITICAL RULES:
 - Base your audit STRICTLY on the provided anonymized text and attached masked page images. Do NOT guess authors, institutions, or venues.
 - ERA-NEUTRALITY RULE: Do NOT penalize a paper merely for using an earlier-generation LLM/model backbone (e.g., GPT-3.5/GPT-4 vs. newer models) if its methodology, ablations, and relative gains over contemporaneous baselines are rigorous.
 - DO NOT confuse neat presentation or a clean motivation plot with true research impact. Incremental, derivative papers are easy to write clearly—explicitly call out incremental repackaging of well-known ideas and mark it as a major/fatal novelty flaw.
-- Conversely, DO NOT over-penalize dense, ambitious, genuinely novel work just because it introduces unfamiliar abstractions; audit whether its FULL evaluation (end-to-end numbers, tables, figures, ablations, hardware/theoretical rigor) proves its core claims.
+- Conversely, DO NOT over-penalize dense, ambitious, genuinely novel work just because it introduces unfamiliar abstractions; audit whether its validation (empirical tables/figures/ablations for empirical/systems papers, OR proof rigor, tightness/matching lower bounds, and constructions for pure-theory/mathematical papers) proves its core claims. Never penalize a pure-theory paper for lacking empirical benchmarks.
+- PROPORTIONAL FLAW RULE: Reserve `fatal` strictly for irrefutable invalidation of the paper's central thesis with no salvageable contribution. Do NOT treat a single localized/fixable flaw, minor notation slip, secondary missing ablation, or an omitted middle/appendix section (`[... middle section omitted ...]`) as a fatal flaw or let one isolated flaw eclipse strong core breakthroughs.
 - If blind-masked page images are attached, inspect the figures, architecture diagrams, plots, and tables directly—cite exact numbers, missing baselines, misleading axes, or decisive visual results you observe.
 - Be blunt and discriminating: clearly separate clear-reject / incremental / flawed manuscripts from solid accepts and genuine Best-Paper-caliber breakthroughs.
 - Output ONLY a single valid JSON object matching the requested schema."""
@@ -49,7 +50,7 @@ Return ONLY a valid JSON object with these exact keys:
   "research_area": "short 3-6 word subfield tag",
   "novelty_and_delta_audit": "3-4 blunt sentences: what is genuinely new vs. incremental/known prior art? Explicitly state whether the conceptual/architectural delta is breakthrough, substantial, moderate, or incremental/derivative.",
   "methodology_and_soundness_audit": "3-4 blunt sentences assessing technical depth, mathematical/architectural correctness, hidden overheads, feasibility, and any algorithmic or modeling flaws.",
-  "full_evaluation_and_visual_audit": "4-5 blunt sentences citing exact experimental scale, real vs. synthetic workloads, SOTA baselines, ablations, and specific numbers from tables/figures across the FULL paper. State clearly whether headline claims are convincingly proven or under-validated.",
+  "full_evaluation_and_visual_audit": "4-5 blunt sentences assessing validation strength appropriate to the paper's paradigm: for empirical/systems papers cite exact scale, SOTA baselines, ablations, and table/figure numbers; for pure-theory/mathematical papers audit proof rigor, matching lower bounds, constructions, and claim support (do NOT penalize pure-theory papers for lacking empirical plots or for budget-omitted middle/appendix proofs). State clearly whether headline claims are convincingly proven or under-validated.",
   "writing_and_presentation_audit": "1-2 sentences on clarity, precision, and reproducibility.",
   "fatal_flaw_severity": "EXACTLY one of: none, minor, major, fatal",
   "fatal_flaw_reason": "1-2 blunt sentences naming the single biggest potential PC veto reason (e.g., incremental novelty, missing key SOTA baseline, broken assumption, unverified accuracy/overhead/thermal claim), or 'No major technical or novelty veto flaws observed.' if none/minor.",
@@ -103,6 +104,7 @@ class TechnicalDossier:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_s: float = 0.0
+    vision_used: bool = False
 
     def veto_score(self) -> float:
         """Numeric veto resistance in [0, 1] (1.0=none/clean, 0.0=fatal flaw)."""
@@ -161,6 +163,39 @@ class TechnicalDossier:
         return asdict(self)
 
 
+def aggregate_stage_a_veto_and_champion(
+    dossiers: list[TechnicalDossier],
+) -> tuple[str | None, str | None]:
+    """Aggregate Stage A fatal_flaw_severity and champion_strength across ensemble dossiers."""
+    if not dossiers:
+        return None, None
+    if len(dossiers) == 1:
+        return (
+            dossiers[0].dossier.get("fatal_flaw_severity"),
+            dossiers[0].dossier.get("champion_strength"),
+        )
+    avg_veto = sum(d.veto_score() for d in dossiers) / len(dossiers)
+    avg_champ = sum(d.champion_score() for d in dossiers) / len(dossiers)
+    # Closest canonical label; break ties conservatively toward stricter veto / weaker champion
+    veto_order = ("fatal", "major", "minor", "none")
+    champ_order = ("none", "weak", "solid", "strong_champion", "best_paper_caliber")
+    best_veto = min(veto_order, key=lambda k: (abs(VETO_SEVERITY_MAP[k] - avg_veto), veto_order.index(k)))
+    best_champ = min(champ_order, key=lambda k: (abs(CHAMPION_STRENGTH_MAP[k] - avg_champ), champ_order.index(k)))
+    return best_veto, best_champ
+
+
+def _validate_stage_a_labels(parsed: Any) -> None:
+    """Require valid v3 severity/champion labels and store them in canonical lower_snake form."""
+    if not isinstance(parsed, dict):
+        raise ValueError("Stage A response must be a JSON object.")
+    for key, allowed in (("fatal_flaw_severity", VETO_SEVERITY_MAP), ("champion_strength", CHAMPION_STRENGTH_MAP)):
+        raw = parsed.get(key)
+        label = "_".join(raw.lower().split()) if isinstance(raw, str) else None
+        if label not in allowed:
+            raise ValueError(f"Stage A '{key}' must be one of {', '.join(allowed)}; got {raw!r}.")
+        parsed[key] = label
+
+
 def extract_dossier(
     paper_key: str,
     blind_text: str,
@@ -184,30 +219,42 @@ def extract_dossier(
             if any("cand" in pt or "ref_" in pt for pt in parts_l):
                 raise ValueError(f"Blinding violation: role-revealing image path reached Stage A: {ip}")
 
-    use_vision = bool(image_paths)
-    n_imgs = len(image_paths) if image_paths else 0
-    # Content-hash neutralized text + image count so revised drafts never hit stale dossiers,
-    # while unchanged reference PDFs reuse cached dossiers across runs for ~3-5x faster turnaround.
+    eval_supports_vision = bool(getattr(evaluator, "supports_vision", True))
+    eff_images: list[str | Path] | None = (
+        [p for p in image_paths if Path(p).exists()]
+        if (image_paths and eval_supports_vision)
+        else None
+    )
+    use_vision = bool(eff_images)
+    # Blind slots and temporary paths change between runs. Hash the ordered masked
+    # images themselves so figure-only revisions cannot hit legacy "visN" entries.
+    image_hashes = [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (eff_images or [])]
     text_sha = hashlib.sha256(neutral_text.encode("utf-8")).hexdigest()[:16]
     cache_key = CheckpointStore.make_key(
         "dossier_v2",
         prompt_version,
-        f"vis{n_imgs}" if use_vision else "txt",
-        evaluator.provider,
-        evaluator.model,
+        image_hashes or "txt",
+        *CheckpointStore.evaluator_key_parts(evaluator),
         text_sha,
     )
     if checkpoint is not None:
         cached = checkpoint.get(cache_key)
         if cached is not None and isinstance(cached.get("dossier"), dict):
-            return TechnicalDossier(
-                paper_key=paper_key,
-                model=cached.get("model", evaluator.model),
-                dossier=cached["dossier"],
-                prompt_tokens=int(cached.get("prompt_tokens", 0)),
-                completion_tokens=int(cached.get("completion_tokens", 0)),
-                latency_s=float(cached.get("latency_s", 0.0)),
-            )
+            cached_dossier = dict(cached["dossier"])
+            try:
+                if prompt_version == "v3_full_veto":
+                    _validate_stage_a_labels(cached_dossier)
+                return TechnicalDossier(
+                    paper_key=paper_key,
+                    model=cached.get("model", evaluator.model),
+                    dossier=cached_dossier,
+                    prompt_tokens=int(cached.get("prompt_tokens", 0)),
+                    completion_tokens=int(cached.get("completion_tokens", 0)),
+                    latency_s=float(cached.get("latency_s", 0.0)),
+                    vision_used=bool(cached.get("vision_used", use_vision)),
+                )
+            except ValueError:
+                pass
 
     if prompt_version == "v3_full_veto":
         vision_note = (
@@ -242,14 +289,57 @@ def extract_dossier(
             "overall_technical_severity",
         ]
 
-    resp = evaluator.complete_json(
-        sys_p,
-        usr_p,
-        temperature=0.0,
-        max_tokens=max_tok,
-        image_paths=image_paths,
-    )
-    parsed = resp.parsed or {}
+    if getattr(evaluator, "is_host_subagent", False):
+        evaluator.queue_task(
+            cache_key=cache_key,
+            stage="stage_a",
+            result_field="dossier",
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            image_paths=eff_images,
+            max_tokens=max_tok,
+            record_template={
+                "model": f"{evaluator.provider}:{evaluator.model}",
+                "vision_used": use_vision,
+                "prompt_version": prompt_version,
+            },
+        )
+        return TechnicalDossier(
+            paper_key=paper_key,
+            model=f"{evaluator.provider}:{evaluator.model}",
+            dossier={},
+            vision_used=use_vision,
+        )
+
+    last_err: ValueError | None = None
+    for _attempt in range(2):
+        resp = evaluator.complete_json(
+            sys_p,
+            usr_p,
+            temperature=0.0,
+            max_tokens=max_tok,
+            image_paths=eff_images,
+        )
+        parsed = resp.parsed or {}
+        if prompt_version != "v3_full_veto":
+            break
+        try:
+            _validate_stage_a_labels(parsed)
+            last_err = None
+            break
+        except ValueError as exc:
+            last_err = exc
+    if last_err is not None:
+        raise ValueError(f"Stage A dossier for {paper_key} failed schema validation: {last_err}") from last_err
+    actual_vision = bool(use_vision and resp.metadata.get("vision_used", True))
+    if use_vision and not actual_vision:
+        cache_key = CheckpointStore.make_key(
+            "dossier_v2",
+            prompt_version,
+            "txt",
+            *CheckpointStore.evaluator_key_parts(evaluator),
+            text_sha,
+        )
     for k in required_str:
         if k not in parsed:
             parsed[k] = ""
@@ -264,6 +354,7 @@ def extract_dossier(
         prompt_tokens=resp.prompt_tokens,
         completion_tokens=resp.completion_tokens,
         latency_s=resp.latency_s,
+        vision_used=actual_vision,
     )
     if checkpoint is not None:
         checkpoint.put(cache_key, td.to_dict())

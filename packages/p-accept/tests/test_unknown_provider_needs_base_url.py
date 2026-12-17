@@ -1,0 +1,79 @@
+"""An unknown provider prefix needs a base URL instead of silently using api.openai.com."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from p_accept.evaluators import create_evaluator, openai_compat
+from p_accept.evaluators.openai_compat import PROVIDER_DEFAULTS
+
+
+@pytest.fixture
+def sent(monkeypatch, tmp_path):
+    # Clean keys, a temp HOME (no opencode auth.json), and every client routed through a recording MockTransport.
+    for var in ("OPENAI_BASE_URL", "ANTHROPIC_API_KEY", *(cfg["env_var"] for cfg in PROVIDER_DEFAULTS.values())):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": 1}'}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    real_openai = openai_compat.OpenAI
+    monkeypatch.setattr(
+        openai_compat,
+        "OpenAI",
+        lambda **kw: real_openai(http_client=httpx.Client(transport=httpx.MockTransport(handler)), **kw),
+    )
+    return requests
+
+
+def test_unknown_provider_with_opencode_key_raises_and_sends_nothing(sent, tmp_path):
+    auth = tmp_path / ".local" / "share" / "opencode" / "auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text(json.dumps({"anthropic": {"type": "api", "key": "sk-ant-test"}}))
+    with pytest.raises(ValueError, match="'anthropic'"):
+        create_evaluator("anthropic:claude-x").complete_json("s", "BLINDED MANUSCRIPT", retries=1)
+    assert sent == []
+
+
+def test_unknown_provider_with_openai_key_raises(sent, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    with pytest.raises(ValueError, match="OPENAI_BASE_URL"):
+        create_evaluator("anthropic:claude-x").complete_json("s", "BLINDED MANUSCRIPT", retries=1)
+    assert sent == []
+
+
+@pytest.mark.parametrize("how", ["env", "arg"])
+def test_custom_provider_with_base_url_still_works(sent, monkeypatch, how):
+    url = "http://127.0.0.1:8000/v1"
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local")
+    if how == "env":
+        monkeypatch.setenv("OPENAI_BASE_URL", url)
+        ev = create_evaluator("vllm:qwen2.5-72b")
+    else:
+        ev = create_evaluator("vllm:qwen2.5-72b", base_url=url)
+    assert ev.complete_json("s", "u", retries=1).parsed == {"ok": 1}
+    assert str(sent[0].url) == f"{url}/chat/completions"
+    assert sent[0].headers["authorization"] == "Bearer sk-local"
+
+
+@pytest.mark.parametrize("provider", sorted(PROVIDER_DEFAULTS))
+def test_known_providers_keep_their_base_url(sent, monkeypatch, provider):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    ev = create_evaluator(f"{provider}:m", api_key="k")
+    assert str(ev._client.base_url).rstrip("/") == PROVIDER_DEFAULTS[provider]["base_url"].rstrip("/")

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import http.client
 import json
 import random
 import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -16,14 +21,25 @@ import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from p_accept.blind import RawPaper, blind_pdf_file
+from p_accept.resources import bundled_path
 from p_accept.presets import (
+    _arxiv_entry_source,
+    _cache_pdf,
+    _is_arxiv_url,
+    _official_pdf_urls,
+    _pdf_page_count,
+    _read_url,
     download_preset_peers,
-    is_valid_pdf,
+    min_pages_for_venue,
     normalize_venue_name,
     paper_identity_keys,
+    peer_source_priority,
+    read_peer_provenance,
+    resolve_arxiv_pdf_by_title,
     search_preset_peers,
     title_jaccard,
     title_tokens,
+    write_peer_provenance,
 )
 
 
@@ -473,11 +489,36 @@ def load_local_pdf_dir(
     candidate_text: str = "",
     strategy: str = "topic_matched",  # "topic_matched" or "random"
     seed: int = 42,
+    prefer_verified: bool = False,
 ) -> list[RawPaper]:
     """Load up to `limit` PDFs from a local directory, selecting same-field peers when > limit PDFs exist."""
-    d = Path(pdf_dir)
-    all_pdfs = sorted(d.glob("*.pdf"))
-    if len(all_pdfs) <= limit:
+    papers = iter_local_pdfs(
+        Path(pdf_dir), venue=venue, year=year, initial_limit=limit, candidate_text=candidate_text,
+        strategy=strategy, seed=seed, prefer_verified=prefer_verified,
+        provenance=read_peer_provenance(Path(pdf_dir)),
+    )
+    return list(islice(papers, limit))
+
+
+def iter_local_pdfs(
+    directory: Path,
+    *,
+    venue: str,
+    year: int | None = None,
+    initial_limit: int,
+    candidate_text: str,
+    strategy: str,
+    seed: int,
+    prefer_verified: bool,
+    provenance: dict[str, dict],
+) -> Iterator[RawPaper]:
+    """Order a directory once and extract full text only as more peers are needed."""
+    all_pdfs = sorted(directory.glob("*.pdf"))
+    preferences = {
+        path: (peer_source_priority(str(provenance.get(path.name, {}).get("provenance"))) if prefer_verified else 0)
+        for path in all_pdfs
+    }
+    if len(all_pdfs) <= initial_limit:
         chosen_pdfs = all_pdfs
     elif strategy == "topic_matched" and candidate_text.strip():
         # Fast Page-0 + abstract scan to select the closest same-field papers without blinding all 400 PDFs
@@ -487,80 +528,78 @@ def load_local_pdf_dir(
         for p in all_pdfs:
             try:
                 with pymupdf.open(str(p)) as doc:
-                    snip = (doc[0].get_text("text")[:2500] if len(doc) > 0 else "") + " " + p.stem.replace("_", " ")
-            except Exception:
-                snip = p.stem.replace("_", " ")
-            snippets.append(snip)
+                    snip = doc[0].get_text("text")[:2500] if len(doc) else ""
+            except (OSError, RuntimeError, ValueError):
+                snip = ""
+            title = provenance.get(p.name, {}).get("title") or ""
+            snippets.append(f"{title} {snip}".strip())
         try:
             vec = TfidfVectorizer(max_features=5000, stop_words="english")
             mat = vec.fit_transform([candidate_text[:4000]] + snippets)
             sims = (mat[0] @ mat[1:].T).toarray().ravel()
-            top_idx = np.argsort(-sims)[:limit]
-            chosen_pdfs = [all_pdfs[int(i)] for i in top_idx]
-        except Exception:
-            rng = random.Random(seed)
-            chosen_pdfs = rng.sample(all_pdfs, limit)
+        except ValueError:  # Empty TF-IDF vocabulary
+            sims = np.zeros(len(all_pdfs))
+
+        # Keep the shortlist independent of filenames, even for identical cover pages.
+        counts = Counter(snippets)
+
+        def topic_key(i: int) -> tuple[int, float, str, bytes]:
+            path, text = all_pdfs[i], snippets[i]
+            digest = hashlib.sha256(path.read_bytes()).digest() if counts[text] > 1 else b""
+            return preferences[path], -sims[i], text, digest
+
+        chosen_pdfs = [all_pdfs[i] for i in sorted(range(len(all_pdfs)), key=topic_key)]
     else:
         rng = random.Random(seed)
-        chosen_pdfs = rng.sample(all_pdfs, limit)
+        # Keep the original seeded sample, then provide unused files as replacements.
+        chosen_pdfs = rng.sample(all_pdfs, len(all_pdfs) if provenance else initial_limit)
+        if len(chosen_pdfs) < len(all_pdfs):
+            chosen = set(chosen_pdfs)
+            remaining = [p for p in all_pdfs if p not in chosen]
+            rng.shuffle(remaining)
+            chosen_pdfs.extend(remaining)
 
-    prov_map: dict[str, dict[str, Any]] = {}
-    prov_file = d / "peer_provenance.json"
-    if prov_file.exists():
-        try:
-            pdata = json.loads(prov_file.read_text(encoding="utf-8"))
-            entries = pdata if isinstance(pdata, list) else (pdata.get("peers") or pdata.get("records") or [])
-            if isinstance(entries, dict):
-                for k, v in entries.items():
-                    if isinstance(v, dict):
-                        prov_map[Path(k).name.casefold()] = v
-            elif isinstance(entries, list):
-                for item in entries:
-                    if isinstance(item, dict):
-                        fn = item.get("filename") or item.get("file") or item.get("path") or ""
-                        if fn:
-                            prov_map[Path(str(fn)).name.casefold()] = item
-        except Exception:
-            pass
-
-    papers: list[RawPaper] = []
+    chosen_pdfs.sort(key=preferences.__getitem__)
     for p in chosen_pdfs:
         rp = blind_pdf_file(p, paper_id=p.stem, venue=venue, year=year, label="reference")
-        rec = prov_map.get(p.name.casefold())
-        if rec:
-            if rec.get("tier") and not rp.metadata.get("tier"):
-                rp.metadata["tier"] = str(rec["tier"])
-            if rec.get("provenance") and not rp.metadata.get("provenance"):
-                rp.metadata["provenance"] = str(rec["provenance"])
-        papers.append(rp)
-    return papers
+        prov_entry = provenance.get(p.name, {})
+        if isinstance(prov_entry, dict):
+            if prov_entry.get("tier"):
+                rp.metadata["tier"] = str(prov_entry["tier"]).strip().lower()
+            if prov_entry.get("award_name"):
+                rp.metadata["award_name"] = str(prov_entry["award_name"]).strip()
+            if prov_entry.get("title") and not rp.title:
+                rp.title = str(prov_entry["title"]).strip()
+        yield rp
 
 
-def _download_verified_pdf(url: str, dest: Path, timeout: int = 30) -> bool:
-    """Download a candidate PDF URL and verify its signature and full-paper page count."""
+def _save_sourced_pdf(dest: Path, source: dict, provenance: dict, *, timeout: int = 30) -> bool:
+    """Reuse a matching sourced PDF, or fetch and record the verified copy."""
+    cached = provenance.get(dest.name, {})
+    min_pages = min_pages_for_venue(source["venue"])
+    if all(cached.get(field) == source[field] for field in source):
+        try:
+            if _pdf_page_count(dest.read_bytes()) >= min_pages:
+                return True
+        except OSError:
+            pass
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "P-Accept/0.2.5 (https://github.com/mikutyan4/P-Accept; academic research tool)",
-                "Accept": "application/pdf,*/*;q=0.8",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
-        if not is_valid_pdf(data):
-            return False
-        dest.write_bytes(data)
-        return True
-    except Exception:
+        data = _read_url(source["source_url"], timeout)
+    except (OSError, ValueError, http.client.HTTPException):
         return False
+    pages = _pdf_page_count(data)
+    if pages < min_pages:
+        return False
+    _cache_pdf(dest, data)
+    provenance[dest.name] = {**source, "pages": pages}
+    return True
 
 
 def _lookup_venue_full_name(venue: str, venues_yaml: Path | None = None) -> str:
     """Resolve full canonical venue name from configs/venues.yaml for exact OpenAlex source matching."""
     import yaml
 
-    yp = venues_yaml or (Path(__file__).resolve().parents[3] / "configs" / "venues.yaml")
+    yp = venues_yaml or bundled_path("configs", "venues.yaml")
     if yp.exists():
         cfg = yaml.safe_load(yp.read_text(encoding="utf-8")) or {}
         venues = cfg.get("venues") or {}
@@ -568,13 +607,6 @@ def _lookup_venue_full_name(venue: str, venues_yaml: Path | None = None) -> str:
             if k.lower() == venue.strip().lower() and isinstance(v, dict) and v.get("full_name"):
                 return str(v["full_name"])
     return venue.strip()
-
-
-def _cached_verified_pdf(path: Path) -> bool:
-    try:
-        return is_valid_pdf(path.read_bytes())
-    except OSError:
-        return False
 
 
 def _matches_candidate(title: str, candidate_title: str) -> bool:
@@ -601,7 +633,7 @@ def fetch_openalex_references(
     headers = {"User-Agent": "P-Accept/0.2.5 (mailto:p-accept-research@users.noreply.github.com)"}
 
     # Step 1: Resolve primary main-track OpenAlex source ID (avoiding workshops/companion/sub-venues)
-    full_name, src_id = _resolve_primary_openalex_source(venue, headers=headers, venues_yaml=venues_yaml)
+    _, src_id = _resolve_primary_openalex_source(venue, headers=headers, venues_yaml=venues_yaml)
 
     # Step 2: Query OpenAlex works for that primary source + year (same-field search when topic is provided)
     works: list[dict[str, Any]] = []
@@ -610,18 +642,6 @@ def fetch_openalex_references(
         w_url = f"https://api.openalex.org/works?filter={urllib.parse.quote(filt)}&per-page={min(100, max(50, count * 5))}"
         if topic.strip():
             w_url += f"&search={urllib.parse.quote(topic.strip())}"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(w_url, headers=headers), timeout=20) as r:
-                works = json.loads(r.read()).get("results", [])
-        except Exception:
-            works = []
-
-    if not works and not src_id:
-        q_txt = f"{full_name} {topic}".strip()
-        w_url = (
-            f"https://api.openalex.org/works?search={urllib.parse.quote(q_txt)}"
-            f"&filter=publication_year:{year},open_access.is_oa:true&per-page={min(100, max(50, count * 5))}"
-        )
         try:
             with urllib.request.urlopen(urllib.request.Request(w_url, headers=headers), timeout=20) as r:
                 works = json.loads(r.read()).get("results", [])
@@ -649,7 +669,8 @@ def fetch_openalex_references(
         rng = random.Random(seed)
         rng.shuffle(works)
 
-    saved: list[Path] = [] if _seen is not None else sorted(out.glob("*.pdf"))[:count]
+    provenance = read_peer_provenance(out)
+    saved: list[Path] = []
     safe_venue = re.sub(r"[^A-Za-z0-9_-]+", "_", venue.strip()) or "venue"
     for w in works:
         if len(saved) >= count:
@@ -683,12 +704,36 @@ def fetch_openalex_references(
             keys.update(paper_identity_keys({"pdf_url": url}))
         if _seen is not None and keys & _seen:
             continue
-        for u in cand_urls[:3]:
-            if dest not in saved and (_cached_verified_pdf(dest) or _download_verified_pdf(u, dest)):
-                saved.append(dest)
-                if _seen is not None:
-                    _seen.update(keys)
+        official = dict.fromkeys(url for candidate in cand_urls[:3] for url in _official_pdf_urls(candidate))
+        sources = [
+            {"source_url": u, "provenance": "official_proceedings", "arxiv_version": None}
+            for u in official
+        ]
+        for source in sources:
+            if _save_sourced_pdf(dest, {
+                **source, "paper_id": wid, "title": title, "venue": venue, "year": year,
+                "tier": None, "similarity": None,
+            }, provenance):
                 break
+        else:
+            if not any(_is_arxiv_url(u) for u in cand_urls):
+                continue
+            resolved = resolve_arxiv_pdf_by_title(title, venue=venue, ref_year=year)
+            if not resolved or (_seen is not None and paper_identity_keys(resolved) & _seen):
+                continue
+            if not _save_sourced_pdf(dest, {
+                "source_url": resolved["pdf_url"], "provenance": resolved["provenance"],
+                "arxiv_version": resolved["arxiv_version"], "paper_id": wid, "title": title,
+                "venue": venue, "year": year, "tier": None, "similarity": None,
+            }, provenance):
+                continue
+            keys.update(paper_identity_keys(resolved))
+        if dest not in saved:
+            saved.append(dest)
+            if _seen is not None:
+                _seen.update(keys)
+    if saved:
+        write_peer_provenance(out, provenance)
     return saved[:count]
 
 
@@ -718,40 +763,39 @@ def fetch_arxiv_references(
     root = ET.fromstring(xml_data)
     entries = root.findall("atom:entry", ns)
 
-    # Prioritize entries whose arXiv comment explicitly cites `venue` and `year`
-    v_pat = re.compile(rf"(?i)\b{re.escape(venue.strip())}\b")
-    verified = [
-        e
-        for e in entries
-        if v_pat.search(e.findtext("arxiv:comment", default="", namespaces=ns) or "")
-        and str(year) in (e.findtext("arxiv:comment", default="", namespaces=ns) or "")
-    ]
-    ordered = verified + [e for e in entries if e not in verified]
+    venue = normalize_venue_name(venue)
+    candidates = []
+    for entry in entries:
+        source = _arxiv_entry_source(entry, venue, year)
+        title = entry.findtext("atom:title", default="", namespaces=ns)
+        if source and not _matches_candidate(title, _candidate_title):
+            candidates.append((entry, title, source))
+    candidates.sort(key=lambda item: item[2]["venue_confirmed"], reverse=True)
 
-    saved: list[Path] = [] if _seen is not None else sorted(out.glob("*.pdf"))[:count]
+    provenance = read_peer_provenance(out)
+    saved: list[Path] = []
     safe_venue = re.sub(r"[^A-Za-z0-9_-]+", "_", venue.strip()) or "venue"
-    for entry in ordered:
+    for entry, title, source in candidates:
         if len(saved) >= count:
             break
-        id_url = (entry.findtext("atom:id", default="", namespaces=ns) or "").strip()
-        arxiv_id = id_url.partition("/abs/")[2]
-        if not arxiv_id:
-            continue
-        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+        arxiv_id = source["arxiv_id"]
         dest = out / f"{safe_venue}_{year}_{arxiv_id.replace('/', '_')}.pdf"
-        title = entry.findtext("atom:title", default="", namespaces=ns)
-        if _matches_candidate(title, _candidate_title):
-            continue
         keys = paper_identity_keys({
             "title": title, "arxiv_id": arxiv_id,
             "doi": entry.findtext("arxiv:doi", default="", namespaces=ns),
         })
-        if _seen is not None and keys & _seen:
+        if dest in saved or (_seen is not None and keys & _seen):
             continue
-        if dest not in saved and (_cached_verified_pdf(dest) or _download_verified_pdf(pdf_url, dest, timeout=35)):
+        if _save_sourced_pdf(dest, {
+            "source_url": source["pdf_url"], "provenance": source["provenance"],
+            "arxiv_version": source["arxiv_version"], "paper_id": arxiv_id, "title": title,
+            "venue": venue, "year": year, "tier": None, "similarity": None,
+        }, provenance, timeout=35):
             saved.append(dest)
             if _seen is not None:
                 _seen.update(keys)
+    if saved:
+        write_peer_provenance(out, provenance)
     return saved[:count]
 
 

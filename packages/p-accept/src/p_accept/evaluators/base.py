@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import threading
@@ -80,17 +81,17 @@ class CheckpointStore:
         self._lock = threading.Lock()
         self._cache: dict[str, dict[str, Any]] = {}
         if self.path.exists():
-            with self.path.open("r", encoding="utf-8") as f:
+            with self.path.open("rb") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
                         continue
                     try:
-                        rec = json.loads(line)
+                        rec = json.loads(line.decode("utf-8"))
                         key = rec.get("cache_key")
                         if key is not None:
                             self._cache[key] = rec
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
 
     @staticmethod
@@ -98,17 +99,27 @@ class CheckpointStore:
         payload = json.dumps(parts, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
+    @staticmethod
+    def evaluator_key_parts(evaluator: BaseOfflineEvaluator) -> tuple[str, ...]:
+        """Keep the provider/model key unless an adapter supplies extra settings."""
+        return (evaluator.provider, evaluator.model, *getattr(evaluator, "cache_options", ()))
+
     def get(self, key: str) -> dict[str, Any] | None:
         with self._lock:
             return self._cache.get(key)
 
     def put(self, key: str, record: dict[str, Any]) -> None:
         entry = {"cache_key": key, "saved_at": time.time(), **record}
-        line = json.dumps(entry, ensure_ascii=False)
+        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
         with self._lock:
+            with self.path.open("a+b") as f:
+                # A stopped run may leave a complete or partial record without a newline.
+                if f.seek(0, io.SEEK_END):
+                    f.seek(-1, io.SEEK_END)
+                    if f.read(1) != b"\n":
+                        line = b"\n" + line
+                f.write(line)
             self._cache[key] = entry
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
 
     def __len__(self) -> int:
         return len(self._cache)
@@ -123,6 +134,7 @@ class BaseOfflineEvaluator(ABC):
 
     provider: str = "unknown"
     model: str = "unknown"
+    supports_vision: bool = False
 
     @abstractmethod
     def complete_json(

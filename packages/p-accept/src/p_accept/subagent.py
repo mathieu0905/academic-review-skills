@@ -62,7 +62,7 @@ PW_PROMPT_VER = "v5_pw_mainbody"
 def _parse_model_spec(model_spec: str) -> tuple[str, str]:
     if ":" in model_spec:
         prov, mod = model_spec.split(":", 1)
-        return prov.strip().lower(), mod.strip()
+        return ("host-subagent" if prov.lower() in ("host", "subagent") else prov.strip().lower()), mod.strip()
     return "subagent", model_spec.strip()
 
 
@@ -140,7 +140,7 @@ def _write_stage_a_manifest(
         cache_key = CheckpointStore.make_key(
             "dossier_v2",
             PROMPT_VER,
-            f"vis{n_imgs}" if n_imgs > 0 else "txt",
+            [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in img_paths] or "txt",
             provider,
             model,
             text_sha,
@@ -181,7 +181,7 @@ def _write_stage_a_manifest(
         sealed_tasks[slot_id] = {
             "paper_key": raw_p.paper_id,
             "cache_key": cache_key,
-            "n_imgs": n_imgs,
+            "n_imgs": n_imgs, "image_paths": img_paths,
             "expected_output_path": str(exp_out.resolve()),
         }
 
@@ -229,6 +229,8 @@ def _ingest_stage_a_and_prepare_b(
         exp_out = Path(info["expected_output_path"])
         if exp_out.exists():
             raw_obj = extract_json_object(exp_out.read_text(encoding="utf-8"))
+            from p_accept.dossier import _validate_stage_a_labels
+            _validate_stage_a_labels(raw_obj)
             td = TechnicalDossier(paper_key=pid, model=model_spec, dossier=raw_obj)
             td_dict = td.to_dict()
             ckpt.put(ck, td_dict)
@@ -446,17 +448,16 @@ def _ingest_stage_b_and_prepare_c(
 
     evaluator = create_evaluator(model_spec)
     blind_by_pid = stage_a_meta["blind_by_pid"]
-    n_imgs_by_pid = {v["paper_key"]: v["n_imgs"] for v in stage_a_meta["tasks"].values()}
+    images_by_pid = {v["paper_key"]: v["image_paths"] for v in stage_a_meta["tasks"].values()}
 
-    def _dummy_imgs(pid: str):
-        n = n_imgs_by_pid[pid]
-        return [f"doc_01/page_m{i}.jpg" for i in range(n)] if n > 0 else None
+    def _stage_images(pid: str):
+        return images_by_pid[pid] or None
 
     cand_dossier = extract_dossier(
-        cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dummy_imgs(cand_pid)
+        cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_stage_images(cand_pid)
     )
     ref_dossiers = [
-        extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dummy_imgs(pid))
+        extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_stage_images(pid))
         for pid in ref_pids
     ]
     rank_res = run_comparative_ranking(
@@ -627,16 +628,12 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
                 seed=args.seed,
             )
 
-    raw_refs = load_local_pdf_dir(
-        refs_dir,
-        venue=args.venue,
-        limit=max(required_k + 5, int(args.k) + 5),
-        candidate_text=cand_q if args.ref_selection == "topic_matched" else "",
-        strategy=args.ref_selection,
-        seed=args.seed,
-    )
-    pool_audit = audit_reference_pool(cand, raw_refs, required_k=required_k, ref_selection=args.ref_selection)
-    refs = pool_audit.valid_refs[: int(args.k)]
+    from p_accept.cli import _load_stage1_pool, enrich_peer_tiers_from_presets
+    pool_audit = _load_stage1_pool(cand, refs_dir, venue=args.venue, k=int(args.k),
+                                   ref_selection=args.ref_selection, seed=args.seed, auto_fetched=False)
+    refs = pool_audit.valid_refs
+    enrich_peer_tiers_from_presets(pool_audit.peer_audits, args.venue, ref_year=prior_yr, target_year=args.year)
+    tiers = {a.paper_id: a.tier for a in pool_audit.peer_audits}
     if len(refs) < required_k or (pool_audit.low_relevance and not override_reason):
         eff_topic = extract_candidate_topic_query(cand, max_terms=5)
         suggestions = suggest_same_field_papers(
@@ -687,6 +684,7 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
         "joint_dims": joint_dims,
         "recheck": recheck,
         "use_global_cache": use_global_cache,
+        "no_sos": args.no_sos,
         "venue": args.venue,
         "year": args.year,
         "ref_year": args.ref_year,
@@ -704,6 +702,7 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
         "out": str(Path(args.out).resolve()) if args.out else str((work_dir / "p_accept_report.pdf").resolve()),
         "cand_paper_id": cand.paper_id,
         "ref_paper_ids": [r.paper_id for r in refs],
+        "peer_tiers": [r.metadata.get("tier") or tiers.get(r.paper_id) or "" for r in refs],
         "stage_a": stage_a_meta,
     }
     (sealed_dir / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -729,8 +728,9 @@ def cmd_subagent_init(args: argparse.Namespace) -> int:
                 candidate_title=cand.title or "",
                 balanced_tiers=False,
                 include_sister_venues=True,
+                allowed_tiers=frozenset({"award", "oral", "spotlight"}),
             )
-            has_preset_oral = sum(1 for m in _ms if str(m.get("tier") or "").lower() in {"award", "oral", "spotlight"}) >= 3
+            has_preset_oral = sum(1 for m in _ms if str(m.get("tier") or "").lower() in {"award", "oral", "spotlight"}) >= 10
         except Exception:
             has_preset_oral = False
         if not has_preset_oral:
@@ -819,12 +819,9 @@ def _check_stage1_triggers_oral(state: dict[str, Any], ckpt: CheckpointStore) ->
     try:
         from p_accept.calibration import (
             PriorAdjustedCalibrator,
-            classify_positioning,
             compute_year_gap_recency_offset,
-            predict_fused_with_ci,
         )
         from p_accept.cli import (
-            DEFAULT_WEIGHTS_PW_JSON,
             DEFAULT_WEIGHTS_V1_JSON,
             DEFAULT_WEIGHTS_V2_JSON,
             _select_pairwise_anchors,
@@ -834,13 +831,12 @@ def _check_stage1_triggers_oral(state: dict[str, Any], ckpt: CheckpointStore) ->
         evaluator = create_evaluator(state["model"])
         sa = state["stage_a"]
         blind_by_pid = sa["blind_by_pid"]
-        n_imgs_by_pid = {v["paper_key"]: v["n_imgs"] for v in sa["tasks"].values()}
+        images_by_pid = {v["paper_key"]: v["image_paths"] for v in sa["tasks"].values()}
         cand_pid = state["cand_paper_id"]
         ref_pids = state["ref_paper_ids"]
 
         def _dimgs(pid: str):
-            n = n_imgs_by_pid[pid]
-            return [f"doc_01/page_m{i}.jpg" for i in range(n)] if n > 0 else None
+            return images_by_pid[pid] or None
 
         c_dos = extract_dossier(cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(cand_pid))
         r_dos = [extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(pid)) for pid in ref_pids]
@@ -868,42 +864,17 @@ def _check_stage1_triggers_oral(state: dict[str, Any], ckpt: CheckpointStore) ->
         rec_off, _ = compute_year_gap_recency_offset(
             target_year=state.get("year"), ref_year=state.get("ref_year"), venue=state["venue"]
         )
-        if DEFAULT_WEIGHTS_PW_JSON.exists():
-            cal_pw = PriorAdjustedCalibrator.load(DEFAULT_WEIGHTS_PW_JSON)
-            cal_pred = predict_fused_with_ci(
-                cal,
-                cal_pw,
-                feat_dict,
-                {"pw_win_rate": pw.pw_win_rate, "pw_margin_mean": pw.pw_margin_mean},
-                venue_accept_rate=pi_v,
-                alpha_pw=0.35,
-                venue_noise_ratio=noise_v,
-                venue_n_reviewers=n_rev,
-                recency_logit_offset=rec_off,
-                k_refs=len(ref_pids),
-                perm_std_overall=ranking.perm_std_overall,
-                seed=state["seed"],
-            )
-        else:
-            cal_pred = cal.predict_with_ci(
-                feat_dict,
-                venue_accept_rate=pi_v,
-                venue_noise_ratio=noise_v,
-                venue_n_reviewers=n_rev,
-                recency_logit_offset=rec_off,
-                k_refs=len(ref_pids),
-                perm_std_overall=ranking.perm_std_overall,
-                seed=state["seed"],
-            )
-        pos = classify_positioning(
-            cal_pred["p_accept"],
-            pi_v,
-            fatal_flaw_severity=c_dos.dossier.get("fatal_flaw_severity"),
-            champion_strength=c_dos.dossier.get("champion_strength"),
+        from p_accept.cli import _calibrate_stage1
+        cal_pred = _calibrate_stage1(
+            argparse.Namespace(seed=state["seed"], no_sos=state.get("no_sos", False)), cal, feat_dict,
+            [(state["model"], c_dos, ranking)], pw, pi_v, noise_v, n_rev, rec_off,
+            ranking.perm_std_overall, state.get("peer_tiers", [""] * len(ref_pids)),
         )
+        pos = cal_pred["positioning"]
         label = str(pos.get("label", "Unknown"))
         return label in ("Accept", "Strong Accept"), label, float(cal_pred["p_accept"])
-    except Exception:
+    except Exception as exc:
+        print(f"Stage 1 preview unavailable: {exc}", file=sys.stderr)
         # Fail-open toward running Stage 2 if quick check cannot resolve
         return True, "Unknown", 0.0
 
@@ -928,19 +899,20 @@ def _auto_fetch_oral_refs(
             candidate_title=cand_title,
             balanced_tiers=False,
             include_sister_venues=True,
+            allowed_tiers=frozenset({"award", "oral", "spotlight"}),
         )
         if not preset_entry or not matches:
             return None
         top_tiers = {"award", "oral", "spotlight"}
         top_matches = [m for m in matches if str(m.get("tier") or "").lower() in top_tiers]
-        if len(top_matches) < 3:
+        if len(top_matches) < k:
             return None
         # Prioritize award > oral > spotlight while preserving similarity order within tier
         tier_rank = {"award": 0, "oral": 1, "spotlight": 2}
         top_matches.sort(key=lambda m: (tier_rank.get(str(m.get("tier") or "").lower(), 9), -float(m.get("similarity", 0.0))))
         oral_cache_dir = work_dir / "oral_refs"
         dl = download_preset_peers(preset_entry, top_matches, k=k, cache_dir=oral_cache_dir, max_attempts=40)
-        if len(dl.get("pdf_paths") or []) >= 3:
+        if len(dl.get("pdf_paths") or []) >= k:
             return oral_cache_dir
         return None
     except Exception:
@@ -1013,18 +985,18 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
         )
         return 2
 
-    oral_refs = load_local_pdf_dir(
-        oral_refs_dir,
-        venue=state["venue"],
-        limit=10,
-        candidate_text=cand_snippet,
-        strategy="topic_matched",
-        seed=state["seed"],
-    )
-    if len(oral_refs) < 3:
+    from p_accept.cli import _load_stage1_pool
+    from p_accept.oral import oral_references
+    first = _load_stage1_pool(cand, Path(state["refs_dir"]), venue=state["venue"], k=state["k"],
+                              ref_selection=state["ref_selection"], seed=state["seed"], auto_fetched=False)
+    pool, cohort_tier = oral_references(
+        cand, first.valid_refs, state["venue"], state["ref_year"] or (state["year"] or 2026) - 1,
+        directory=Path(oral_refs_dir), fetch=False, k=10)
+    oral_refs = pool.valid_refs
+    if len(oral_refs) < 10 or pool.low_relevance:
         manifest = {"stage": "stage_oral_a", "triggered": False, "reason": "insufficient_oral_peers", "tasks": []}
         (oral_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        print(f"[STAGE 2 ORAL/DP REQUIRED] Only {len(oral_refs)} valid PDFs found in {oral_refs_dir} (need >= 3, target 10).")
+        print(f"[STAGE 2 ORAL/DP REQUIRED] Only {len(oral_refs)} valid PDFs found in {oral_refs_dir} (need 10 disjoint, relevant top-tier peers).")
         return 2
 
     stage_oral_a_meta = _write_stage_a_manifest(
@@ -1041,6 +1013,7 @@ def cmd_subagent_prepare_oral(args: argparse.Namespace) -> int:
     )
     state["oral_refs_dir"] = str(oral_refs_dir)
     state["oral_ref_paper_ids"] = [r.paper_id for r in oral_refs]
+    state["oral_audits"] = [vars(a) for a in pool.peer_audits]
     state["stage_oral_a"] = stage_oral_a_meta
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
     manifest = json.loads((oral_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -1138,13 +1111,12 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
         evaluator = create_evaluator(state["model"])
         oa = state["stage_oral_a"]
         blind_by_pid = oa["blind_by_pid"]
-        n_imgs_by_pid = {v["paper_key"]: v["n_imgs"] for v in oa["tasks"].values()}
+        images_by_pid = {v["paper_key"]: v["image_paths"] for v in oa["tasks"].values()}
         cand_pid = state["cand_paper_id"]
         oral_pids = state["oral_ref_paper_ids"]
 
         def _dimgs(pid: str):
-            n = n_imgs_by_pid[pid]
-            return [f"doc_01/page_m{i}.jpg" for i in range(n)] if n > 0 else None
+            return images_by_pid[pid] or None
 
         c_dos = extract_dossier(cand_pid, blind_by_pid[cand_pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(cand_pid))
         r_dos = [extract_dossier(pid, blind_by_pid[pid], evaluator, checkpoint=ckpt, prompt_version=PROMPT_VER, image_paths=_dimgs(pid)) for pid in oral_pids]
@@ -1221,6 +1193,13 @@ def cmd_subagent_finalize(args: argparse.Namespace) -> int:
         checkpoint=state["checkpoint"],
         no_cache=False,
         no_pdf=False,
+        no_sos=state.get("no_sos", False),
+        no_oral=True,
+        staged_oral=({"status": "scored", "accepted_score": accepted_score_pct / 100,
+                      "overall_percentile": accepted_score_pct / 100, "k_refs": len(oral_pids),
+                      "ranking": oral_rank.to_dict(), "pairwise": oral_pw.to_dict(),
+                      "overall_mean_rank": mean_rank_ov, "recency_logit_offset": 0.0,
+                      "references": state.get("oral_audits", [])} if stage2_summary else None),
         lang=args.lang or state.get("lang", "en"),
         allow_nonstandard_protocol=state.get("allow_nonstandard_protocol"),
         out=str(out_path),
@@ -1344,6 +1323,7 @@ def register_subagent_parser(subparsers: Any) -> None:
     p_init.add_argument("--allow-nonstandard-protocol", default=None)
     p_init.add_argument("--work-dir", required=True)
     p_init.add_argument("--out", default=None)
+    p_init.add_argument("--no-sos", action="store_true", help="Disable the pool difficulty adjustment")
     p_init.set_defaults(func=cmd_subagent_init)
 
     p_submit = ss.add_parser("submit", help="Submit one subagent JSON output")

@@ -76,7 +76,7 @@ POSITIONING_TIERS: tuple[dict[str, Any], ...] = (
         "label": "Borderline Reject",
         "short": "Borderline Rej.",
         "zh": "边缘拒稿",
-        "min_llr": -0.55,
+        "min_llr": -0.45,
         "color": "#d97706",
         "summary": "Below the typical accepted-peer bar; targeted experiments or stronger technical justification are needed to cross the cutoff.",
     },
@@ -85,7 +85,7 @@ POSITIONING_TIERS: tuple[dict[str, Any], ...] = (
         "label": "Borderline Accept",
         "short": "Borderline Acc.",
         "zh": "边缘录用",
-        "min_llr": -0.05,
+        "min_llr": 0.20,
         "color": "#2563eb",
         "summary": "Right around the venue cutoff; outcome will depend heavily on reviewer assignment and rebuttal execution.",
     },
@@ -94,7 +94,7 @@ POSITIONING_TIERS: tuple[dict[str, Any], ...] = (
         "label": "Accept",
         "short": "Accept",
         "zh": "建议录用",
-        "min_llr": 0.65,
+        "min_llr": 0.90,
         "color": "#0d9488",
         "summary": "Comfortably above the venue's typical acceptance bar and competitive against prior-year accepted papers.",
     },
@@ -109,36 +109,7 @@ POSITIONING_TIERS: tuple[dict[str, Any], ...] = (
     },
 )
 
-# Empirically calibrated, domain-aware sublinear recency-drift adjustment when comparing
-# Year T drafts against Year T-g peers. Because Stage A/B/C prompts already enforce
-# era-neutrality guards, residual recency drift is modest and saturates sublinearly via
-# log2(1 + |gap|), with smaller coefficients for slower-churn systems/arch/SE/security venues.
-DEFAULT_FORWARD_YEAR_RECENCY_OFFSET: float = -0.20
-DOMAIN_RECENCY_BASE_OFFSET: dict[str, float] = {
-    "machine_learning": -0.25,
-    "nlp": -0.25,
-    "computer_vision": -0.25,
-    "systems": -0.15,
-    "computer_architecture": -0.15,
-    "software_engineering": -0.15,
-    "security": -0.15,
-    "systems_databases": -0.15,
-    "eda_hardware": -0.15,
-    "hci": -0.15,
-}
-DOMAIN_RECENCY_CAP: dict[str, float] = {
-    "machine_learning": 0.50,
-    "nlp": 0.50,
-    "computer_vision": 0.50,
-    "systems": 0.30,
-    "computer_architecture": 0.30,
-    "software_engineering": 0.30,
-    "security": 0.30,
-    "systems_databases": 0.30,
-    "eda_hardware": 0.30,
-    "hci": 0.30,
-}
-
+DEFAULT_FORWARD_YEAR_RECENCY_OFFSET: float = 0.0
 
 # Strength-of-Schedule (SoS) peer-pool difficulty calibration:
 # Compensates when a Stage 1 reference pool is systematically harder (e.g., overloaded with
@@ -150,7 +121,7 @@ SOS_POOL_QUALITY_SD: float = 0.065
 SOS_BASE_REL_SCORE: float = 5.45
 SOS_POOL_REL_SD: float = 0.55
 SOS_SLOPE_BETA: float = 0.48
-SOS_LOGIT_CAP: float = 0.85
+SOS_LOGIT_CAP: float = 0.30
 SOS_TIER_BONUS: dict[str, float] = {
     "award": 0.25,
     "best": 0.25,
@@ -176,7 +147,7 @@ def compute_pool_sos_offset(
     A balanced accepted-paper pool (mean blind quality ~0.30, relative score ~5.45) yields
     ~0.00 offset (preserving standard OpenReview calibration). A harder-than-typical pool
     (e.g., containing Oral/Best-Paper outliers) yields a positive compensation (+logit), while
-    a softer pool yields a negative correction (-logit), bounded to [-0.85, +0.85].
+    a softer pool yields a negative correction (-logit), bounded to [-0.30, +0.30].
     """
     tier_bonuses: list[float] = []
     if peer_tiers:
@@ -189,7 +160,9 @@ def compute_pool_sos_offset(
                     break
             tier_bonuses.append(b)
     mean_tier_bonus = float(np.mean(tier_bonuses)) if tier_bonuses else 0.0
-    eff_mean_q = float(np.clip(float(ref_mean_quality) + mean_tier_bonus, 0.0, 1.0))
+    # Treat tier evidence as a floor, never an additive reward for the same quality.
+    eff_mean_q = float(np.clip(max(float(ref_mean_quality), SOS_BASE_QUALITY + mean_tier_bonus)
+                               if mean_tier_bonus > 0 else float(ref_mean_quality), 0.0, 1.0))
 
     z_q = float(np.clip((eff_mean_q - SOS_BASE_QUALITY) / SOS_POOL_QUALITY_SD, -2.0, 2.0))
     z_rel = float(np.clip((float(rel_score_ref_mean) - SOS_BASE_REL_SCORE) / SOS_POOL_REL_SD, -1.5, 1.5))
@@ -217,51 +190,16 @@ def compute_year_gap_recency_offset(
     domain: str | None = None,
     per_year_offset: float | None = None,
 ) -> tuple[float, float | None]:
-    """Compute signed, sublinear, domain-aware recency-drift logit offset from year gap.
-
-    Returns ``(logit_offset, year_gap)`` where ``year_gap = target_year - effective_peer_year``:
-      - ``year_gap > 0`` (newer draft vs. older peers): modest saturating negative offset.
-      - ``year_gap == 0`` (same-year cohort): ``0.0``.
-      - ``year_gap < 0`` (older paper backtested vs. newer peers): positive compensation.
-    """
-    dom = (domain or "").strip().lower()
-    if not dom and venue:
-        v_up = venue.strip().upper()
-        try:
-            venues_cfg = load_venues()
-            for k, v in venues_cfg.items():
-                if k.upper() == v_up:
-                    dom = str(v.get("domain") or "").strip().lower()
-                    break
-        except Exception:
-            pass
-        if not dom:
-            if any(x in v_up for x in ("ATC", "OSDI", "SOSP", "EUROSYS", "NSDI", "SOCC", "FAST")):
-                dom = "systems"
-            elif any(x in v_up for x in ("CCS", "SECURITY", "NDSS", "S&P", "OAKLAND")):
-                dom = "security"
-            elif any(x in v_up for x in ("ICSE", "FSE", "ASE", "ISSTA", "TOSEM", "TSE")):
-                dom = "software_engineering"
-            elif any(x in v_up for x in ("ICLR", "NEURIPS", "ICML", "ACL", "EMNLP", "CVPR", "ICCV", "ECCV", "AAAI", "COLM")):
-                dom = "machine_learning"
-    base_off = float(per_year_offset) if per_year_offset is not None else DOMAIN_RECENCY_BASE_OFFSET.get(dom, DEFAULT_FORWARD_YEAR_RECENCY_OFFSET)
-    cap = DOMAIN_RECENCY_CAP.get(dom, 0.40) if per_year_offset is None else abs(float(per_year_offset)) * 2.0
-
+    """Report the observed year gap without penalizing paper age."""
     if target_year is None:
-        return round(base_off, 4), None
+        return 0.0, None
     eff_peer_year: float | None = mean_peer_year
     if eff_peer_year is None and ref_year is not None:
         eff_peer_year = float(ref_year)
     if eff_peer_year is None:
-        return round(base_off, 4), 1.0
+        return 0.0, 1.0
     gap = float(target_year) - float(eff_peer_year)
-    if abs(gap) < 1e-6:
-        return 0.0, 0.0
-    sign = 1.0 if gap > 0 else -1.0
-    sublinear_factor = float(np.log1p(min(abs(gap), 3.0)) / np.log(2.0))
-    raw_offset = sign * sublinear_factor * base_off
-    clamped = float(np.clip(raw_offset, -cap, cap))
-    return round(clamped, 4), round(gap, 2)
+    return 0.0, round(gap, 2)
 
 
 def classify_positioning(
@@ -305,11 +243,11 @@ def classify_positioning(
     veto_capped = False
     sev = (fatal_flaw_severity or "").strip().lower()
     champ = (champion_strength or "").strip().lower().replace(" ", "_")
-    if "fatal" in sev and tier_idx > 2:
+    if sev == "fatal" and tier_idx > 2:
         tier_idx = 2  # Cap at Borderline Accept when a fatal flaw is identified
         tier = POSITIONING_TIERS[tier_idx]
         veto_capped = True
-    elif "major" in sev and champ in ("none", "weak") and tier_idx > 3:
+    elif sev == "major" and champ in ("none", "weak") and tier_idx > 3:
         tier_idx = 3  # Cap at Accept (never Strong Accept / Best-Paper caliber) when major flaw + weak champion
         tier = POSITIONING_TIERS[tier_idx]
         veto_capped = True
@@ -352,7 +290,60 @@ def classify_positioning(
         "venue_cutoffs": cutoffs,
         "single_shot_cutoffs": ss_cutoffs,
         "veto_capped": veto_capped,
+        "stage2_capped": False,
     }
+
+
+STRONG_ACCEPT_STAGE2_MIN_SCORE = 0.50  # Strong Accept also requires Stage 2 Accepted Score > 50%
+
+
+def apply_stage2_strong_accept_gate(
+    positioning: dict[str, Any],
+    oral_comparison: dict[str, Any] | None,
+    *,
+    min_stage2_score: float = STRONG_ACCEPT_STAGE2_MIN_SCORE,
+) -> dict[str, Any]:
+    """Require Stage 2 Accepted Score > 50% to retain the Strong Accept positioning tier.
+
+    Preserves the reported Stage 1 Oracle P(Accept) untouched (no recalibration). When Stage 1
+    clears the Strong Accept probability cutoff (tier_index == 4) and Stage 2 ran, the tier is
+    capped at Accept (tier_index = 3) unless Stage 2 Accepted Score strictly exceeds 50%.
+    """
+    out = dict(positioning)
+    out.setdefault("stage2_capped", False)
+    if not isinstance(oral_comparison, dict) or oral_comparison.get("status") != "scored":
+        return out
+
+    raw_s2 = oral_comparison.get("accepted_score")
+    if raw_s2 is None:
+        raw_s2 = oral_comparison.get("overall_percentile")
+    if raw_s2 is None:
+        return out
+
+    s2_score = float(raw_s2)
+    if int(out.get("tier_index", 0)) >= 4 and s2_score <= float(min_stage2_score):
+        accept_tier = POSITIONING_TIERS[3]
+        out.update(
+            {
+                "tier_key": accept_tier["key"],
+                "tier_index": 3,
+                "label": accept_tier["label"],
+                "short_label": accept_tier["short"],
+                "label_zh": accept_tier["zh"],
+                "color": accept_tier["color"],
+                "summary": accept_tier["summary"],
+                "stage2_capped": True,
+                "stage2_gate_note": (
+                    f"Cleared the Stage 1 Strong Accept probability bar, capped at Accept because "
+                    f"Stage 2 Accepted Score ({s2_score * 100.0:.0f}%) did not exceed 50%."
+                ),
+                "stage2_gate_note_zh": (
+                    f"第一阶段达到强烈推荐概率线，但因第二阶段录用论文内得分（{s2_score * 100.0:.0f}%）未超过 50%，"
+                    f"综合定位定档为建议录用。"
+                ),
+            }
+        )
+    return out
 
 
 def clip_prob(p: np.ndarray | float, eps: float = 1e-5) -> np.ndarray:

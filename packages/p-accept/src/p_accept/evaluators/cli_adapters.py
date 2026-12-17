@@ -8,7 +8,6 @@ or browse the internet.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import tempfile
 import time
@@ -17,15 +16,33 @@ from typing import Any
 
 from p_accept.evaluators.base import BaseOfflineEvaluator, EvalResponse, extract_json_object
 
+DEFAULT_CODEX_EFFORT = "medium"
+CODEX_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+
 
 class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
     """Wraps `codex exec` in strict offline, read-only, empty-dir mode."""
 
     provider = "codex-cli"
+    supports_vision: bool = True
 
-    def __init__(self, model: str = "gpt-6-luna", timeout: float = 240.0) -> None:
+    def __init__(
+        self,
+        model: str = "gpt-6-luna",
+        timeout: float = 240.0,
+        *,
+        reasoning_effort: str | None = None,
+    ) -> None:
         self.model = model
         self.timeout = timeout
+        self.reasoning_effort = reasoning_effort if reasoning_effort is not None else DEFAULT_CODEX_EFFORT
+        if self.reasoning_effort not in CODEX_REASONING_EFFORTS:
+            raise ValueError(f"Invalid Codex reasoning effort: {self.reasoning_effort!r}")
+
+    @property
+    def cache_options(self) -> tuple[str, ...]:
+        # Keep existing checkpoints usable by default. Opt-in efforts get separate entries.
+        return () if self.reasoning_effort == DEFAULT_CODEX_EFFORT else (self.reasoning_effort,)
 
     def complete_json(
         self,
@@ -49,9 +66,10 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
             with tempfile.TemporaryDirectory(prefix="p_accept_codex_") as tmpdir:
                 out_file = Path(tmpdir) / "last_msg.txt"
                 cmd = [
-                    shutil.which("codex") or "codex",
+                    "codex",
                     "exec",
                     "--ephemeral",
+                    "--ignore-user-config",
                     "--skip-git-repo-check",
                     "--sandbox",
                     "read-only",
@@ -59,9 +77,13 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
                     self.model,
                     "-c",
                     'web_search="disabled"',
+                    "-c",
+                    f'model_reasoning_effort="{self.reasoning_effort}"',
                     "-o",
                     str(out_file),
                 ]
+                for feature in ("apps", "plugins", "shell_tool", "unified_exec", "multi_agent"):
+                    cmd.extend(["--disable", feature])
                 if image_paths:
                     for img in image_paths:
                         img_p = Path(img)
@@ -74,7 +96,6 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
                         cwd=tmpdir,
                         input=full_prompt,
                         capture_output=True,
-                        text=True,
                         encoding="utf-8",
                         errors="replace",
                         timeout=self.timeout,
@@ -110,6 +131,7 @@ class ClaudeCLIOfflineEvaluator(BaseOfflineEvaluator):
     """Wraps `claude -p --tools ""` in strict zero-tools offline mode."""
 
     provider = "claude-cli"
+    supports_vision: bool = False
 
     def __init__(self, model: str | None = None, timeout: float = 180.0) -> None:
         self.model = model or "default"
@@ -131,10 +153,11 @@ class ClaudeCLIOfflineEvaluator(BaseOfflineEvaluator):
             t0 = time.perf_counter()
             with tempfile.TemporaryDirectory(prefix="p_accept_claude_") as tmpdir:
                 cmd = [
-                    shutil.which("claude") or "claude",
+                    "claude",
                     "-p",
                     "--tools",
                     "",
+                    "--strict-mcp-config",
                     "--no-session-persistence",
                     "--system-prompt",
                     system_prompt,
@@ -148,10 +171,9 @@ class ClaudeCLIOfflineEvaluator(BaseOfflineEvaluator):
                     proc = subprocess.run(
                         cmd,
                         cwd=tmpdir,
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
-                        encoding="utf-8",
-                        errors="replace",
                         timeout=self.timeout,
                         check=False,
                     )
